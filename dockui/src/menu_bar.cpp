@@ -51,12 +51,14 @@ namespace Gdiplus{using std::min;using std::max;}
 #include "notification_center.h"
 #include "design_tokens.h"
 #include "glass_params.h"
+#include "glass_clarity.h"
 #include "workshop.h"
 #include "custom_icons.h"
 #include "user_sound_icons.h"
 #include "backdrop_wgc.h"
 #include "vblank.h"
 #include "fullscreen_window.h"
+#include "display_geometry.h"
 #include <map>
 #include "menu_hit_region.h"
 #include "menubar_extras.h"
@@ -398,6 +400,8 @@ bool gameCompatibility=false,gameSuppressed=false;
 // hooks and capture paused) until it exits. Process names only; nothing is opened.
 docky::game::Watcher menuGameWatch;bool listedGameMenu=false;
 struct DragClip{bool active=false,hasDock=false,fill=false,snap=false,calibrated=false,pending=false,dwellFill=false;HWND target=nullptr;
+    HMONITOR monitor=nullptr;
+    LONG monitorBottom=0;
     RECT clip{},virt{},startVisible{};LONG topLimit=0,line=0,workTop=0,workBottom=0;POINT lastPt{};ULONGLONG dwellStart=0;
     int side=-1;LONG push=0,pushUp=0;int resets=0;DWORD shellPid=0;std::vector<HWND> before,hidden;}dragClip;
 LONG DragDetent(){return Px(72);}        // raw counts of extra push that release the Dock edge
@@ -415,6 +419,13 @@ void DropRawMouse(){
 }
 // Fill preview: a translucent rounded rectangle over the area the window will fill, just behind the dragged window.
 HWND fillPreview=nullptr;
+RECT WorkAreaWithDock(HMONITOR monitor,const MONITORINFO& info){
+    const HWND dock=FindWindowW(L"LiquidDockV01",nullptr);
+    if(!dock||!IsWindowVisible(dock)||MonitorFromWindow(dock,MONITOR_DEFAULTTONULL)!=monitor)return info.rcWork;
+    const auto band=reinterpret_cast<INT_PTR>(GetPropW(dock,docky::geometry::kDockPlateBandProperty));
+    if(band<=0||band>=info.rcMonitor.bottom-info.rcMonitor.top)return info.rcWork;
+    return docky::geometry::LimitWorkAreaToDock(info.rcWork,info.rcMonitor,static_cast<LONG>(band));
+}
 void ShowFillPreview(bool show){
     if(!show){if(fillPreview)ShowWindow(fillPreview,SW_HIDE);return;}
     if(!fillPreview){
@@ -426,8 +437,9 @@ void ShowFillPreview(bool show){
         const DWORD round=2;DwmSetWindowAttribute(fillPreview,DWMWA_WINDOW_CORNER_PREFERENCE,&round,sizeof(round));
         SetWindowDisplayAffinity(fillPreview,WDA_EXCLUDEFROMCAPTURE);  // never part of a glass backdrop
     }
-    MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(MonitorFromWindow(barWindow,MONITOR_DEFAULTTOPRIMARY),&mi))return;
-    RECT r=mi.rcWork;InflateRect(&r,-Px(4),-Px(4));
+    const HMONITOR monitor=dragClip.monitor;
+    MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(monitor,&mi))return;
+    RECT r=WorkAreaWithDock(monitor,mi);InflateRect(&r,-Px(4),-Px(4));
     SetWindowPos(fillPreview,dragClip.target&&IsWindow(dragClip.target)?dragClip.target:HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
 void UpdateFill(const wchar_t* why){
@@ -445,14 +457,27 @@ void ApplyDragClip(){
 // out at once by moving the cursor to the limit.
 void SetDragLimits(DragClip& c,POINT pt,const RECT& visible){
     c.topLimit=c.workTop+(pt.y-visible.top);                         // window top >= below the menu bar
-    c.hasDock=false;
-    MONITORINFO mi{sizeof(mi)};
-    if(GetMonitorInfoW(MonitorFromWindow(barWindow,MONITOR_DEFAULTTOPRIMARY),&mi)&&mi.rcWork.bottom<mi.rcMonitor.bottom){
-        c.hasDock=true;c.line=c.workBottom-(visible.bottom-pt.y);      // cursor y where window bottom == Dock top
-        c.side=pt.y<=c.line?-1:1;
-        if(c.line<=c.topLimit+1)c.hasDock=false;
-    }
+    c.line=c.workBottom-(visible.bottom-pt.y);                        // cursor y where window bottom == Dock top
+    c.hasDock=c.workBottom<c.monitorBottom&&c.line>c.topLimit+1;
+    c.side=pt.y<=c.line?-1:1;
     if(pt.y<c.topLimit){SetCursorPos(pt.x,c.topLimit);DLOG(L"menu: window pulled out from under the menu bar (%ld px)",c.topLimit-pt.y);}
+}
+void RefreshDragWorkArea(){
+    DragClip& c=dragClip;
+    MONITORINFO info{sizeof(info)};if(!GetMonitorInfoW(c.monitor,&info))return;
+    const RECT work=WorkAreaWithDock(c.monitor,info);
+    if(work.top==c.workTop&&work.bottom==c.workBottom&&info.rcMonitor.bottom==c.monitorBottom)return;
+    c.topLimit+=work.top-c.workTop;
+    c.line+=work.bottom-c.workBottom;
+    c.workTop=work.top;c.workBottom=work.bottom;c.monitorBottom=info.rcMonitor.bottom;
+    if(c.pending)return;
+    POINT pt{};if(!GetCursorPos(&pt))return;
+    const bool hadDock=c.hasDock;
+    c.hasDock=c.workBottom<c.monitorBottom&&c.line>c.topLimit+1;
+    if(!hadDock)c.side=pt.y<=c.line?-1:1;
+    c.push=0;
+    ApplyDragClip();
+    if(c.fill)ShowFillPreview(true);
 }
 // The move-start event arrives after the drag threshold, before the window has followed the cursor, so the first grab
 // offset can be a few pixels short (measured: 6 px). Once the window has moved and the cursor rests for one tick, the
@@ -472,8 +497,12 @@ void CalibrateDragClip(){
     if(visible.top==c.startVisible.top&&visible.left==c.startVisible.left)return;  // not following yet
     c.calibrated=true;
     const LONG oldTop=c.topLimit,oldLine=c.line;
+    const bool hadDock=c.hasDock;const int side=c.side;
     SetDragLimits(c,pt,visible);
-    if(oldTop==c.topLimit&&(!c.hasDock||oldLine==c.line))return;
+    // Correcting the grab offset may put the cursor over the corrected line. Only the
+    // deliberate push through the detent should change which side the drag is on.
+    if(hadDock&&c.hasDock)c.side=side;
+    if(oldTop==c.topLimit&&hadDock==c.hasDock&&(!c.hasDock||oldLine==c.line))return;
     DLOG(L"menu: drag limits calibrated (top %ld->%ld, dock line %ld->%ld)",oldTop,c.topLimit,oldLine,c.line);
     ApplyDragClip();
 }
@@ -538,8 +567,9 @@ void CALLBACK OnMoveSizeStart(HWINEVENTHOOK,DWORD,HWND w,LONG object,LONG,DWORD,
     if(object!=OBJID_WINDOW||!w||!barWindow||GetAncestor(w,GA_ROOT)!=w||!IsWindowVisible(w)||IsIconic(w))return;
     if(GetWindowLongW(w,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)return;
     POINT pt{};if(!GetCursorPos(&pt)||!(GetAsyncKeyState(VK_LBUTTON)&0x8000))return;  // keyboard moves are left alone
-    MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(MonitorFromWindow(barWindow,MONITOR_DEFAULTTOPRIMARY),&mi))return;
-    if(MonitorFromPoint(pt,MONITOR_DEFAULTTONULL)!=MonitorFromWindow(barWindow,MONITOR_DEFAULTTOPRIMARY))return;
+    const HMONITOR monitor=MonitorFromWindow(barWindow,MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(monitor,&mi))return;
+    if(MonitorFromPoint(pt,MONITOR_DEFAULTTONULL)!=monitor)return;
     RECT frame{},visible{};if(!GetWindowRect(w,&frame))return;
     if(FAILED(DwmGetWindowAttribute(w,DWMWA_EXTENDED_FRAME_BOUNDS,&visible,sizeof(visible))))visible=frame;
     const bool zoomed=IsZoomed(w)!=FALSE;  // a maximized window only moves (Windows restores it under the cursor)
@@ -558,7 +588,9 @@ void CALLBACK OnMoveSizeStart(HWINEVENTHOOK,DWORD,HWND w,LONG object,LONG,DWORD,
     if(!zoomed&&UnfillForDrag(w,pt)){
         if(GetWindowRect(w,&frame)&&FAILED(DwmGetWindowAttribute(w,DWMWA_EXTENDED_FRAME_BOUNDS,&visible,sizeof(visible))))visible=frame;
     }
-    DragClip c;c.active=true;c.target=w;c.startVisible=visible;c.workTop=mi.rcWork.top;c.workBottom=mi.rcWork.bottom;c.lastPt=pt;
+    const RECT work=WorkAreaWithDock(monitor,mi);
+    DragClip c;c.active=true;c.target=w;c.monitor=monitor;c.monitorBottom=mi.rcMonitor.bottom;
+    c.startVisible=visible;c.workTop=work.top;c.workBottom=work.bottom;c.lastPt=pt;
     c.virt={GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_XVIRTUALSCREEN)+GetSystemMetrics(SM_CXVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN)+GetSystemMetrics(SM_CYVIRTUALSCREEN)};
     c.clip=c.virt;c.pending=zoomed;
     if(!zoomed)SetDragLimits(c,pt,visible);
@@ -568,7 +600,8 @@ void CALLBACK OnMoveSizeStart(HWINEVENTHOOK,DWORD,HWND w,LONG object,LONG,DWORD,
     if(!dragClip.pending)ApplyDragClip();
     EnsureRawMouse();
     SetTimer(barWindow,kDragClipTimer,30,nullptr);
-    DLOG(L"menu: drag limits %ls (top %ld, dock line %ld side %d, hide snap %d)",dragClip.pending?L"pending restore":L"on",dragClip.topLimit,dragClip.hasDock?dragClip.line:-1L,dragClip.side,dragClip.snap?1:0);
+    DLOG(L"menu: drag limits %ls (top %ld, dock line %ld side %d, hide snap %d), work bottom %ld",
+         dragClip.pending?L"pending restore":L"on",dragClip.topLimit,dragClip.hasDock?dragClip.line:-1L,dragClip.side,dragClip.snap?1:0,dragClip.workBottom);
 }
 // macOS full screen from the maximize button (the middle caption button, macOS's green button): when a window becomes
 // maximized right after a press on its maximize button it is enlarged to cover the whole monitor, which hides the menu
@@ -602,7 +635,7 @@ void OnLeftDown(){
 //   the whole monitor (WorkOverride), so it covers the screen. Restore (button, double-click, Win+Down) leaves it.
 struct FullscreenWindow{HWND w=nullptr;};
 std::vector<FullscreenWindow> buttonFullscreen;
-struct FilledWindow{HWND w=nullptr;RECT normal{};};  // normal: the size to give back, in workspace coordinates
+struct FilledWindow{HWND w=nullptr;RECT normal{},area{};};  // normal: restore bounds in workspace coordinates
 std::vector<FilledWindow> filledWindows;
 bool fullscreenBusy=false;
 bool CoversMonitor(HWND w){
@@ -622,14 +655,17 @@ bool IsFilled(HWND w){return FilledIndex(w)>=0;}
 // What Fill gives back is the placement's normal rect: the size before maximizing (double-click) or the current size.
 void FillWindow(HWND w,const wchar_t* why){
     WINDOWPLACEMENT wp{sizeof(wp)};if(!GetWindowPlacement(w,&wp))return;
-    MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),&mi))return;
+    const HMONITOR monitor=MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(monitor,&mi))return;
+    const RECT work=WorkAreaWithDock(monitor,mi);
     const RECT normal=wp.rcNormalPosition;
     fullscreenBusy=true;
     if(IsZoomed(w)){wp.showCmd=SW_SHOWNORMAL;wp.flags=0;SetWindowPlacement(w,&wp);}  // a normal window again, then sized
-    PlaceVisible(w,mi.rcWork);
+    PlaceVisible(w,work);
     fullscreenBusy=false;
-    const int i=FilledIndex(w);if(i>=0)filledWindows[static_cast<size_t>(i)].normal=normal;else filledWindows.push_back({w,normal});
-    wchar_t cls[96]{};GetClassNameW(w,cls,96);DLOG(L"menu: window filled between the bar and the Dock (%ls) class=%ls",why,cls);
+    const FilledWindow filled{w,normal,work};
+    const int i=FilledIndex(w);if(i>=0)filledWindows[static_cast<size_t>(i)]=filled;else filledWindows.push_back(filled);
+    wchar_t cls[96]{};GetClassNameW(w,cls,96);DLOG(L"menu: window filled between the bar and the Dock (%ls) class=%ls bottom=%ld",why,cls,work.bottom);
 }
 void Unfill(size_t i,const wchar_t* why){
     const FilledWindow f=filledWindows[i];filledWindows.erase(filledWindows.begin()+static_cast<std::ptrdiff_t>(i));
@@ -649,15 +685,29 @@ bool UnfillForDrag(HWND w,POINT pt){
     DLOG(L"menu: filled window dragged away; previous size restored");
     return true;
 }
-// A filled window counts as filled while its visible frame still matches the work area; the user resizing or moving it
-// some other way ends that (it then keeps its new size).
+// Keep a filled window attached when the Dock edge moves. A window the user has moved keeps its new size.
 void MaintainFilled(){
+    if(fullscreenApp)return;  // the true-fullscreen work area is temporary
     for(size_t i=0;i<filledWindows.size();){
-        const HWND w=filledWindows[i].w;bool keep=IsWindow(w)&&!IsIconic(w);
+        FilledWindow& filled=filledWindows[i];
+        const HWND w=filled.w;bool keep=IsWindow(w)&&!IsIconic(w);
         if(keep&&!IsZoomed(w)){
+            const HMONITOR monitor=MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST);
             RECT visible{};MONITORINFO mi{sizeof(mi)};
-            if(FAILED(DwmGetWindowAttribute(w,DWMWA_EXTENDED_FRAME_BOUNDS,&visible,sizeof(visible)))||!GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),&mi))keep=false;
-            else{const LONG t=Px(3);keep=std::abs(visible.left-mi.rcWork.left)<=t&&std::abs(visible.top-mi.rcWork.top)<=t&&std::abs(visible.right-mi.rcWork.right)<=t&&std::abs(visible.bottom-mi.rcWork.bottom)<=t;}
+            if(FAILED(DwmGetWindowAttribute(w,DWMWA_EXTENDED_FRAME_BOUNDS,&visible,sizeof(visible)))||!GetMonitorInfoW(monitor,&mi))keep=false;
+            else{
+                const RECT work=WorkAreaWithDock(monitor,mi);
+                const LONG tolerance=Px(3);
+                const auto matches=[&](const RECT& r){
+                    return std::abs(visible.left-r.left)<=tolerance&&std::abs(visible.top-r.top)<=tolerance&&
+                           std::abs(visible.right-r.right)<=tolerance&&std::abs(visible.bottom-r.bottom)<=tolerance;
+                };
+                if(matches(work))filled.area=work;
+                else if(matches(filled.area)&&!EqualRect(&work,&filled.area)){
+                    fullscreenBusy=true;PlaceVisible(w,work);fullscreenBusy=false;
+                    filled.area=work;
+                }else keep=matches(filled.area);
+            }
         }
         if(!keep){filledWindows.erase(filledWindows.begin()+static_cast<std::ptrdiff_t>(i));continue;}
         ++i;
@@ -781,9 +831,26 @@ void OnDragRawInput(HRAWINPUT input){
 }
 void CALLBACK OnMoveSizeEnd(HWINEVENTHOOK,DWORD,HWND w,LONG object,LONG,DWORD,DWORD){
     const bool fill=dragClip.active&&dragClip.fill&&dragClip.target==w;
+    POINT pt{};
+    const bool atDock=dragClip.active&&dragClip.hasDock&&dragClip.target==w&&GetCursorPos(&pt)&&
+        std::abs(pt.y-dragClip.line)<=2;
+    const HMONITOR monitor=dragClip.monitor;
     ReleaseDragClip();
     if(object!=OBJID_WINDOW||!OrdinaryWindow(w)||fullscreenApp||IsZoomed(w))return;
     if(fill&&(GetWindowLongW(w,GWL_STYLE)&WS_MAXIMIZEBOX)){FillWindow(w,L"held against the menu bar");return;}
+    if(atDock&&!Arranged(w)){
+        MONITORINFO info{sizeof(info)};RECT frame{},visible{};
+        if(GetMonitorInfoW(monitor,&info)&&GetWindowRect(w,&frame)){
+            if(FAILED(DwmGetWindowAttribute(w,DWMWA_EXTENDED_FRAME_BOUNDS,&visible,sizeof(visible))))visible=frame;
+            const RECT work=WorkAreaWithDock(monitor,info);
+            if(work.bottom<info.rcMonitor.bottom&&visible.bottom-visible.top<work.bottom-work.top){
+                const LONG dy=work.bottom-visible.bottom;
+                if(dy)SetWindowPos(w,nullptr,frame.left,frame.top+dy,0,0,
+                    SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+                return;
+            }
+        }
+    }
     ClampBelowBar(w,L"move end");
 }
 // macOS: true full screen (the app covers the whole monitor: F11, a full-screen button, games) hides the menu bar and the
@@ -1800,6 +1867,7 @@ bool StartHosts(HWND h){
     return true;
 }
 LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l) {
+    if(m==dock::glassclarity::Message()&&m!=0){Render(h);return 0;}  // Settings is dragging the Liquid Glass slider
     switch(m) {
     case WM_CREATE: barWindow=h;{std::lock_guard<std::mutex> lock(statusShared->mutex);statusShared->window=h;}{std::lock_guard<std::mutex> lock(workshopShared->mutex);workshopShared->window=h;}Place(h);Update(h);RequestStatus();RequestWorkshop();SampleSensors();/* baseline: speeds after the first 1 s tick */SetTimer(h,1,1000,nullptr);SetTimer(h,4,5000,nullptr);SetTimer(h,kFullscreenTimer,250,nullptr);SetTimer(h,kBackdropTimer,500,nullptr);inputLayout=ForegroundLayout();SetTimer(h,kInputTimer,300,nullptr);return 0;
     case WM_TIMER: if(w==kDragClipTimer){  // safety: never leave the cursor confined; re-assert if the move loop reset it
@@ -1807,7 +1875,7 @@ LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l) {
             static ULONGLONG upSince=0;const bool down=(GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0;
             if(!dragClip.target||!IsWindow(dragClip.target)){upSince=0;ReleaseDragClip();}
             else if(!down){if(!upSince)upSince=GetTickCount64();else if(GetTickCount64()-upSince>400){upSince=0;ReleaseDragClip();}}
-            else if(dragClip.active){upSince=0;if(!dragClip.pending){RECT now{};if(GetClipCursor(&now)&&!EqualRect(&now,&dragClip.clip)){++dragClip.resets;ClipCursor(&dragClip.clip);}}CalibrateDragClip();DragDwell();HideSnapUi();}
+            else if(dragClip.active){upSince=0;RefreshDragWorkArea();if(!dragClip.pending){RECT now{};if(GetClipCursor(&now)&&!EqualRect(&now,&dragClip.clip)){++dragClip.resets;ClipCursor(&dragClip.clip);}}CalibrateDragClip();DragDwell();HideSnapUi();}
             return 0;}
         if(w==kBackdropTimer){if(SampleBarBackdrop(h))Render(h);return 0;}
         if(w==kHostsRetryTimer){if(StartHosts(h))KillTimer(h,kHostsRetryTimer);return 0;}
@@ -1831,7 +1899,7 @@ LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l) {
                 docky::notify::DebugBanner(L"Amazon",L"4+ star savings for you!",L"Get 21% off BONTEC Desk Keyboard Tray for Black Friday Week");}
             if(devNotificationCenter)ToggleNotificationCenter(h);return 0;}
         if(w==kReleaseCheckTimer){KillTimer(h,kReleaseCheckTimer);if(!dragClip.active)ClampBelowBar(GetForegroundWindow(),L"button released");return 0;}
-        if(w==1){Update(h);const bool themeChanged=RefreshTheme();const bool sensorsChanged=SampleSensors();if(themeChanged||sensorsChanged)Render(h);SyncShade(h);const auto revision=liquid::settings::ReadRevision(themeSettingsPath);if(revision!=settingsRevision){settingsRevision=revision;const auto current=liquid::settings::Load(themeSettingsPath);docky::ui::SetLanguage(current.value.appearance.language);hideSnapLayouts=current.value.dock.hideSnapLayouts;gameCompatibility=current.value.dock.gameCompatibility;docky::notify::SetCapture(current.value.menuBar.captureNotifications);docky::notify::SetHideSystemBanners(current.value.menuBar.hideSystemNotifications);if(menuScalePercent!=current.value.menuBar.scalePercent){menuScalePercent=current.value.menuBar.scalePercent;ClosePopup();Place(h);Render(h);}docky::vblank::SetCaps(current.value.performance.animationFps,current.value.performance.captureFps);DLOG(L"shared settings changed; status=%d hideSnap=%d",static_cast<int>(current.status),hideSnapLayouts?1:0);}const auto wr=liquid::settings::ReadRevision(workshopRoot+L"\\active.txt");if(wr!=workshopRevision){workshopRevision=wr;RequestWorkshop();}}else if(w==2)DestroyWindow(h);else if(w==4){RequestStatus();RequestWorkshop();ReloadManifests(h,false);PruneExtensions(h);}else if(w==6&&devTrace!=INVALID_HANDLE_VALUE&&devInitialPopup>=0){KillTimer(h,6);const int selected=devInitialPopup;devInitialPopup=-1;if(selected==9){for(size_t i=0;i<extras.size();++i)if(extras[i].kind==ExtraKind::Chevron){ToggleHiddenPopup(h,i);break;}}else if(selected==3||selected==1||selected==0||selected==5)TogglePanel(h,selected);else ToggleStatusPopup(h,selected);}else if(w==7&&devTrace!=INVALID_HANDLE_VALUE&&devInitialKey){
+        if(w==1){Update(h);const bool themeChanged=RefreshTheme();const bool sensorsChanged=SampleSensors();if(themeChanged||sensorsChanged)Render(h);SyncShade(h);const auto revision=liquid::settings::ReadRevision(themeSettingsPath);if(revision!=settingsRevision){settingsRevision=revision;const auto current=liquid::settings::Load(themeSettingsPath);docky::ui::SetLanguage(current.value.appearance.language);if(dock::glassclarity::Seed(current.value.appearance.glassTint))Render(h);hideSnapLayouts=current.value.dock.hideSnapLayouts;gameCompatibility=current.value.dock.gameCompatibility;docky::notify::SetCapture(current.value.menuBar.captureNotifications);docky::notify::SetHideSystemBanners(current.value.menuBar.hideSystemNotifications);if(menuScalePercent!=current.value.menuBar.scalePercent){menuScalePercent=current.value.menuBar.scalePercent;ClosePopup();Place(h);Render(h);}docky::vblank::SetCaps(current.value.performance.animationFps,current.value.performance.captureFps);DLOG(L"shared settings changed; status=%d hideSnap=%d",static_cast<int>(current.status),hideSnapLayouts?1:0);}const auto wr=liquid::settings::ReadRevision(workshopRoot+L"\\active.txt");if(wr!=workshopRevision){workshopRevision=wr;RequestWorkshop();}}else if(w==2)DestroyWindow(h);else if(w==4){RequestStatus();RequestWorkshop();ReloadManifests(h,false);PruneExtensions(h);}else if(w==6&&devTrace!=INVALID_HANDLE_VALUE&&devInitialPopup>=0){KillTimer(h,6);const int selected=devInitialPopup;devInitialPopup=-1;if(selected==9){for(size_t i=0;i<extras.size();++i)if(extras[i].kind==ExtraKind::Chevron){ToggleHiddenPopup(h,i);break;}}else if(selected==3||selected==1||selected==0||selected==5)TogglePanel(h,selected);else ToggleStatusPopup(h,selected);}else if(w==7&&devTrace!=INVALID_HANDLE_VALUE&&devInitialKey){
         KillTimer(h,7);HWND target=popup;if(!target&&liquid::cc::IsOpen())target=FindWindowW(L"LiquidControlCenter",L"DockOver Control Center");DWORD pid=0;if(target)GetWindowThreadProcessId(target,&pid);
         bool sent=false;if(target&&pid==GetCurrentProcessId()){if(devInitialKey==0x10000){const UINT testDpi=GetDpiForWindow(target);const LPARAM pt=MAKELPARAM(MulDiv(120,testDpi,96),MulDiv(126,testDpi,96));sent=PostMessageW(target,WM_LBUTTONDOWN,MK_LBUTTON,pt)&&PostMessageW(target,WM_LBUTTONUP,0,pt);}else sent=PostMessageW(target,WM_KEYDOWN,static_cast<WPARAM>(devInitialKey),0)!=FALSE;}
         DLOG(L"dev: own-window key=%d sent=%d",devInitialKey,sent);devInitialKey=0;
@@ -1916,7 +1984,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
     if(argv){for(int i=1;i<argc;++i){std::wstring a=argv[i];if(a==L"--exit-after"&&i+1<argc)exitAfter=static_cast<unsigned>(_wtoi(argv[++i]));else if(a==L"--log"&&i+1<argc)dock::Log::Get().Open(argv[++i]);else if(a==L"--control-center")openControlCenter=true;
       else if(a==L"--dev-diag"&&i+1<argc)devPath=argv[++i];else if(a==L"--dev-hover"&&i+1<argc)devHover=argv[++i];else if(a==L"--dev-popup"&&i+1<argc)devPopup=argv[++i];else if(a==L"--dev-key"&&i+1<argc)devKey=argv[++i];else if(a==L"--dev-png"&&i+1<argc)devPngPath=argv[++i];else if(a==L"--dev-next"&&i+1<argc)devNext=argv[++i];else if(a==L"--dev-popup-bmp"&&i+1<argc)devPopupBmpPath=argv[++i];else if(a==L"--dev-route"&&i+1<argc)devRouteName=argv[++i];else if(a==L"--workshop-root"&&i+1<argc){workshopRoot=argv[++i];explicitWorkshop=true;}else if(a==L"--settings-path"&&i+1<argc){themeSettingsPath=argv[++i];explicitSettings=true;}else if(a==L"--dev-visual-capture")visualCaptureTest=true;else if(a==L"--dev-tray")devTray=true;else if(a==L"--dev-notification")devNotification=true;else if(a==L"--dev-notification-center")devNotificationCenter=true;else if(a==L"--dev-bar-style"&&i+1<argc){const std::wstring v=argv[++i];barStyleForce=v==L"light"?1:v==L"dark"?0:-1;}}LocalFree(argv);}
     if(visualCaptureTest&&(!explicitSettings||!explicitWorkshop||devPath.empty()||exitAfter==0||exitAfter>120||SamePath(themeSettingsPath,liquid::settings::DefaultPath())||SamePath(workshopRoot,docky::workshop::DefaultRoot()))){CloseHandle(single);return 2;}
-    liquid::cc::SetSettingsPath(themeSettingsPath);liquid::cc::SetWorkshopRoot(workshopRoot);settingsRevision=liquid::settings::ReadRevision(themeSettingsPath);{const auto current=liquid::settings::Load(themeSettingsPath);gameCompatibility=current.value.dock.gameCompatibility;hideSnapLayouts=current.value.dock.hideSnapLayouts;menuScalePercent=current.value.menuBar.scalePercent;docky::notify::Start(themeSettingsPath);docky::notify::SetCapture(current.value.menuBar.captureNotifications);docky::notify::SetHideSystemBanners(current.value.menuBar.hideSystemNotifications);}RefreshTheme();
+    liquid::cc::SetSettingsPath(themeSettingsPath);liquid::cc::SetWorkshopRoot(workshopRoot);settingsRevision=liquid::settings::ReadRevision(themeSettingsPath);{const auto current=liquid::settings::Load(themeSettingsPath);dock::glassclarity::Seed(current.value.appearance.glassTint);gameCompatibility=current.value.dock.gameCompatibility;hideSnapLayouts=current.value.dock.hideSnapLayouts;menuScalePercent=current.value.menuBar.scalePercent;docky::notify::Start(themeSettingsPath);docky::notify::SetCapture(current.value.menuBar.captureNotifications);docky::notify::SetHideSystemBanners(current.value.menuBar.hideSystemNotifications);}RefreshTheme();
     if((!devHover.empty()||!devPopup.empty()||!devKey.empty()||!devPngPath.empty()||!devNext.empty()||!devPopupBmpPath.empty()||!devRouteName.empty())&&devPath.empty()){CloseHandle(single);return 2;}
     auto statusIndex=[](const std::wstring& s)->int {if(s==L"wifi")return 0;if(s==L"sound")return 1;if(s==L"battery")return 2;if(s==L"control")return 3;if(s==L"clock")return 4;if(s==L"bluetooth")return 5;if(s==L"input")return 6;if(s==L"hidden")return 9;return -1;};
     if((!devHover.empty()&&devHover!=L"logo"&&devHover!=L"app"&&statusIndex(devHover)<0)||(!devPopup.empty()&&devPopup!=L"context"&&(statusIndex(devPopup)<0||statusIndex(devPopup)==4))){CloseHandle(single);return 2;}

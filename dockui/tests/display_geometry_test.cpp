@@ -10,5 +10,18 @@ int main(){
  r=ClampPopup(work,-4000,-500,4000,4000);if(!EqualRect(&r,&work))return 3;
  RECT second{0,0,2560,1440};auto a=DockOnMonitor(second,900,196);RECT workWithTaskbar{0,0,2560,1392};
  (void)workWithTaskbar;auto b=DockOnMonitor(second,900,196);if(!EqualRect(&a,&b)||a.bottom!=1440)return 4;
- std::puts("PASS monitor-relative Dock and clipped popup physical coordinates at 100/150/200% DPI");return 0;
+ // A hidden 48 px taskbar still displaced QUERYPOS, while only the old 28 px Dock band was reserved.
+ const RECT staleWork{0,30,2560,1412};
+ const RECT correctedWork{0,30,2560,1364};
+ auto capped=LimitWorkAreaToDock(staleWork,second,76);
+ if(!EqualRect(&capped,&correctedWork))return 5;
+ const RECT largerReservation{0,30,2560,1320};
+ capped=LimitWorkAreaToDock(largerReservation,second,76);
+ if(!EqualRect(&capped,&largerReservation))return 6;
+ capped=LimitWorkAreaToDock(staleWork,second,0);
+ if(!EqualRect(&capped,&staleWork))return 7;
+ const RECT upperMonitor{-1920,-1200,0,-120}, upperWork{-1920,-1160,0,-168};
+ capped=LimitWorkAreaToDock(upperWork,upperMonitor,110);
+ if(capped.bottom!=-230)return 8;
+ std::puts("PASS monitor-relative Dock geometry and reconciliation of the Dock plate with the work area");return 0;
 }

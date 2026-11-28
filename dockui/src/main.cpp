@@ -21,6 +21,7 @@ static volatile const char liquidBuildMarker[] = LIQUID_BUILD_MARKER;
 #include "dock_model.h"
 #include "frame_ready.h"
 #include "display_geometry.h"
+#include "suite_install.h"
 #include "drag_reorder.h"
 #include "icon_mask.h"
 #include "minimize_dock.h"
@@ -50,6 +51,7 @@ static volatile const char liquidBuildMarker[] = LIQUID_BUILD_MARKER;
 #include <roapi.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 #include "glass_params.h"
+#include "glass_clarity.h"
 #include "glass_studio.h"
 #include "launchpad.h"
 #include "app_registry.h"
@@ -80,6 +82,7 @@ constexpr UINT_PTR kTimerLaunchpadPrewarm = 4;  // app discovery and icon cache 
 constexpr UINT_PTR kTimerDragRemoval = 5;
 constexpr UINT_PTR kTimerWindowPreview = 6;
 constexpr UINT_PTR kTimerFullscreen = 7;
+constexpr UINT_PTR kTimerDockAppBar = 59;
 constexpr UINT kDragRemovalDwellMs = 300;
 constexpr UINT_PTR kTimerApplicationsPrewarm = 58;  // the resident Applications window, started hidden after the Dock
 static HWND ApplicationsWindow(HANDLE process);  // the resident Applications window of that process, if any
@@ -323,13 +326,17 @@ private:
     std::vector<uint32_t> DockIconPixels(size_t index, UINT& w, UINT& h);  // CPU copy of the icon as the Dock shows it
     void OnRButtonUp(float x, float y);
     void OpenSettingsPage(const wchar_t* page);
-    void UpdateDockAppBar();  // reserve / release the Dock band as a bottom AppBar (MyDockFinder "window boundary")
+    void UpdateDockAppBar(bool queryPosition = true);
+    LONG DockPlateTop() const;
+    void PublishDockPlateBand();
+    void QueueDockAppBarUpdate();
+    void RemoveDockAppBar();
     void ToggleStageManager();
     static constexpr UINT kDockAppBarMsg = WM_APP + 78;
     // macOS: an app in true full screen (covering the whole monitor, e.g. F11 / its full-screen button) hides the Dock;
     // a maximized window keeps it. Detection also runs when the menu bar is disabled.
     docky::StageManager stageManager_;
-    int bottomOffsetPercent_ = 0;
+    float bottomOffsetPercent_ = 0;  // stepless (Settings > Dock > Dock bottom offset)
     HWND fullscreenWindow_ = nullptr;
     bool fullscreenApp_ = false;
     bool gameSuppressed_ = false;
@@ -351,13 +358,16 @@ private:
     bool genie_ = false, pausedWindowsAnimation_ = false;
     void ApplyGenie(bool on);
     void MinimizedChanged(HWND w, bool added);
-    void PlaceMinimizedTiles();
+    void PlaceMinimizedTiles(const DockFrame& layout);
     void SetFullscreenApp(bool full);
     void CheckFullscreen();
     void SetGameSuppressed(bool suppress);
     void ApplyGameMode();
     bool dockAppBar_ = false, dockAppBarEnabled_ = false;
     RECT dockAppBarRect_{};
+    HMONITOR dockAppBarMonitor_ = nullptr;
+    DWORD dockAppBarShellPid_ = 0;
+    LONG publishedDockBand_ = 0;
     void OnKey(WPARAM key);
     void OnDrop(HDROP drop);
     void PinPaths(const std::vector<std::wstring>& paths, int insert);
@@ -783,7 +793,7 @@ int App::Run(HINSTANCE instance, const Options& options) {
     dockPackRoot_=opt_.workshopRoot.empty()?docky::workshop::DefaultRoot():opt_.workshopRoot;
     dockPackRevision_=liquid::settings::ReadRevision(dockPackRoot_+L"\\active.txt");
     LoadDockWorkshop();
-    { const auto initial = liquid::settings::Load(opt_.desktopSettingsPath).value; statusCells_ = initial.dock.statusCells; menuBarEnabled_ = initial.menuBar.enabled; statusPercent_ = initial.dock.statusBatteryPercent; statusTileStyle_ = initial.dock.statusTileStyle;
+    { const auto initial = liquid::settings::Load(opt_.desktopSettingsPath).value; dock::glassclarity::Seed(initial.appearance.glassTint); statusCells_ = initial.dock.statusCells; menuBarEnabled_ = initial.menuBar.enabled; statusPercent_ = initial.dock.statusBatteryPercent; statusTileStyle_ = initial.dock.statusTileStyle;
       showDownloads_ = initial.dock.showDownloads; showTrash_ = initial.dock.showTrash; showDivider_ = initial.dock.showDivider; lockIcons_ = initial.dock.lockIcons; tailOrder_ = initial.dock.tailOrder;
       if (!menuBarEnabled_ && statusCells_.empty()) statusCells_ = liquid::settings::Dock{}.statusCells; }  // the menu bar is off: status items need a home
     LoadItems();
@@ -951,6 +961,10 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == dock::glassclarity::Message() && msg != 0) {  // Settings is dragging the Liquid Glass slider
+        needsFrame_ = true;
+        return 0;
+    }
     switch (msg) {
     case dock::applications::OpenFromWinKey:
         if (!fullscreenApp_ && !GameMode()) OpenApplications();
@@ -1039,6 +1053,11 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case liquid::settings::kDockOffsetPreviewMsg: {  // Settings is dragging the bottom offset slider: follow it live
+        const float percent = std::clamp(static_cast<float>(wp) / 100.0f, 0.0f, 25.0f);
+        if (std::fabs(percent - bottomOffsetPercent_) > 1e-4f) { bottomOffsetPercent_ = percent; ApplyWindowLayout(L"offset preview"); StartAnimating(); }
+        return 0;
+    }
     case kMsgCaptureAvailable:
         if (glass_.backdrop == BackdropKind::Live && backdrop_.ProcessCapture(windowRect_)) {
             if (LowLatActive()) { backdropDirty_ = true; lastDockBackdrop_ = Now(); } else needsFrame_ = true;  // low latency: the UI layer stays cached
@@ -1064,6 +1083,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;}
     case WM_TIMER:
         if (wp == kTimerFullscreen) { CheckFullscreen(); return 0; }
+        if (wp == kTimerDockAppBar) { KillTimer(hwnd_, kTimerDockAppBar); UpdateDockAppBar(); return 0; }
         if (wp == kTimerWindowPreview) { TickWindowPreview(); return 0; }
         if (wp == kTimerDragRemoval) {
             if (dragging_) {
@@ -1082,6 +1102,8 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == kTimerRunning) {
+            // Also covers taskbar visibility changes that arrive without an AppBar callback.
+            if (dockAppBarEnabled_ && !autoHide_ && !fullscreenApp_) UpdateDockAppBar(false);
             {   // Game compatibility, games list: a listed program runs -> hidden, capture stopped (checked every 2 s, also
                 // while suppressed, so the Dock returns within ~2 s after the program exits). Names only, no process opened.
                 const std::wstring& game = gameWatch_.Poll(opt_.desktopSettingsPath, gameCompatSetting_);
@@ -1121,6 +1143,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             tickMark(4);
             const auto revision=liquid::settings::ReadRevision(opt_.desktopSettingsPath);
             if(revision!=settingsRevision_){settingsRevision_=revision;const auto current=liquid::settings::Load(opt_.desktopSettingsPath);
+                if(dock::glassclarity::Seed(current.value.appearance.glassTint)) needsFrame_=true;  // Appearance > Liquid Glass
                 docky::ui::SetLanguage(current.value.appearance.language);
                 docky::vblank::SetCaps(current.value.performance.animationFps,current.value.performance.captureFps);
                 if(appearanceMode_!=current.value.appearance.mode){appearanceMode_=current.value.appearance.mode;if(opaqueFallback_)needsFrame_=true;}
@@ -1128,7 +1151,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                 if(mask!=iconMaskEnabled_){iconMaskEnabled_=mask;BuildIcons();needsFrame_=true;DLOG(L"icon mask: %ls",mask?L"on":L"off");}
                 if(current.value.dock.genieMinimize!=genie_)ApplyGenie(current.value.dock.genieMinimize);
                 const float mag = 1.0f + current.value.dock.magnification / 100.0f;
-                if (std::fabs(mag - model_.m.maxScale) > 0.001f || bottomOffsetPercent_ != current.value.dock.bottomOffsetPercent) {
+                if (std::fabs(mag - model_.m.maxScale) > 0.001f || std::fabs(bottomOffsetPercent_ - current.value.dock.bottomOffsetPercent) > 1e-4f) {
                     model_.m.maxScale = mag;
                     bottomOffsetPercent_ = current.value.dock.bottomOffsetPercent;
                     ApplyWindowLayout(L"Dock geometry settings");
@@ -1251,10 +1274,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case kDockAppBarMsg:
         // Windows also sends ABN_FULLSCREENAPP for the virtual-desktop switch animation. Check the actual window.
         if (wp == ABN_FULLSCREENAPP) CheckFullscreen();
-        if (wp == ABN_POSCHANGED) {  // another appbar / the taskbar changed: recompute (bounded, never a notify loop)
-            static ULONGLONG last = 0; const ULONGLONG t = GetTickCount64();
-            if (t - last > 500) { last = t; dockAppBarRect_ = {}; UpdateDockAppBar(); }
-        }
+        if (wp == ABN_POSCHANGED) QueueDockAppBarUpdate();
         return 0;
     case WM_SETTINGCHANGE: {
         if (wp == SPI_SETWORKAREA) ApplyWindowLayout(L"work area changed");
@@ -1381,7 +1401,16 @@ void App::RequestDownloadsPreview(){
     }).detach();
 }
 void App::ResolveItem(PinnedItem& item) {
-    if (item.isMinimized) return;  // label and id are set when the tile is created
+    if (item.isMinimized) {
+        // Keep an icon ready if a minimized window's preview has no usable pixels.
+        if (item.pixels.empty()) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(item.window, &pid);
+            const auto image = docky::suite::ProcessImage(pid);
+            if (!image.empty()) LoadShellIconPixels(image, kIconPx, item.pixels, item.iconW, item.iconH);
+        }
+        return;  // label and id are set when the tile is created
+    }
     if (item.isLaunchpad) { item.stableId="system:launchpad:v1";item.label=iconStore_.Label(item.stableId);if(item.label.empty())item.label=L"Launchpad";
         item.pixels=dock::launchpad::MakeDockIcon(kIconPx);item.iconW=item.iconH=kIconPx;ApplyDockWorkshop(item,"dock.launchpad");if(liquid::theme::IsDark(appearanceMode_,systemDark_)&&!ApplyDockWorkshop(item,"dock.launchpad.dark"))ApplyPersonalDarkIcon(item,L"launchpad-dark.png");return; }
     if (item.isRecycleBin) { item.label=L"Recycle Bin";item.stableId="system:recyclebin:v1";if(auto alias=iconStore_.Label(item.stableId);!alias.empty())item.label=std::move(alias);item.recycleFull=RecycleBinFull();
@@ -2096,6 +2125,7 @@ void App::MinimizedChanged(HWND w, bool added) {
     const auto it = std::find(minimized_.begin(), minimized_.end(), w);
     if (added) {
         if (it != minimized_.end()) return;
+        if (!hiddenRegion_) dock::minimize::StartPendingGenie(w);
         minimized_.push_back(w);
         PinnedItem m; m.isMinimized = true; m.window = w; wchar_t title[256]{}; GetWindowTextW(w, title, 256); m.label = title;
         char id[40]{}; sprintf_s(id, "min:%p", static_cast<void*>(w)); m.stableId = id;
@@ -2107,15 +2137,28 @@ void App::MinimizedChanged(HWND w, bool added) {
     }
     NormalizeSections(); pressed_ = -1;
     ApplyWindowLayout(added ? L"window minimized" : L"window restored");
+    if (added && genie_) {
+        // Start the transition with the new tile geometry before rebuilding the icon atlas.
+        // Normal frames refine its position as the Dock animates.
+        DockFrame layout;
+        model_.Compute(layout, Now());
+        PlaceMinimizedTiles(layout);
+    }
+    if (added) {
+        const auto tile = std::find_if(items_.begin(), items_.end(), [w](const PinnedItem& item) {
+            return item.isMinimized && item.window == w;
+        });
+        if (tile != items_.end()) ResolveItem(*tile);
+    }
     BuildIcons(); StartAnimating(); needsFrame_ = true;
 }
 // Each frame: tell the minimize overlay where every minimized tile's icon is on screen (it moves with magnification,
 // reordering and auto-hide).
-void App::PlaceMinimizedTiles() {
-    if (minimized_.empty() || frame_.items.size() != items_.size()) return;
+void App::PlaceMinimizedTiles(const DockFrame& layout) {
+    if (minimized_.empty() || layout.items.size() != items_.size()) return;
     for (size_t i = 0; i < items_.size(); ++i) {
         if (!items_[i].isMinimized) continue;
-        const auto& g = frame_.items[i];
+        const auto& g = layout.items[i];
         RECT r{windowRect_.left + static_cast<LONG>(std::lround(g.left * scale_)), windowRect_.top + static_cast<LONG>(std::lround(g.top * scale_)) + static_cast<LONG>(appliedOffset_),
                0, 0};
         r.right = r.left + static_cast<LONG>(std::lround(g.size * scale_)); r.bottom = r.top + static_cast<LONG>(std::lround(g.size * scale_));
@@ -2151,7 +2194,7 @@ void App::ApplyWindowLayout(const wchar_t* reason) {
     GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTOPRIMARY), &mi);
     const RECT monitor = mi.rcMonitor;
     const int monitorWidth = monitor.right - monitor.left, monitorHeight = monitor.bottom - monitor.top;
-    const int bottomOffsetPixels = static_cast<int>(static_cast<long long>(monitorHeight) * bottomOffsetPercent_ / 100);
+    const int bottomOffsetPixels = static_cast<int>(std::lround(monitorHeight * bottomOffsetPercent_ / 100.0f));
     model_.m.bottomMargin = bottomOffsetPixels / scale_;
     resizeMaxSize_ = model_.MaxIconSizeForWidth(monitorWidth / scale_);
     if (model_.m.icon > resizeMaxSize_) model_.SetIconSize(static_cast<float>(resizeMaxSize_));
@@ -2176,7 +2219,8 @@ void App::ApplyWindowLayout(const wchar_t* reason) {
     liquid::popup::SetRenderDevice(renderer_.Device());
     dock::downloads::SetFanDevice(renderer_.Device());  // the Downloads Fan too (no device of its own: ~37 driver threads less)
     SetFullRegion(false, true);
-    UpdateDockAppBar();
+    PublishDockPlateBand();
+    QueueDockAppBarUpdate();
     needsFrame_ = true;
     logGeometry_ = true;
     DLOG(L"layout (%ls): dpi %.0f, %d items, window %dx%d at (%d,%d), monitor (%ld,%ld)-(%ld,%ld), base dock %.1f DIP, "
@@ -2345,7 +2389,9 @@ void App::CheckFullscreen() {
 void App::SetFullscreenApp(bool full) {
     if (!hwnd_ || full == fullscreenApp_) return;
     fullscreenApp_ = full;
+    PublishDockPlateBand();
     if (full) { liquid::popup::Close(); leftAt_ = Now() - 1.0; }  // slide away now; the bottom edge reveals it
+    else QueueDockAppBarUpdate();
     ApplyGameMode();
     needsFrame_ = true; StartAnimating();
     DLOG(L"dock: full-screen app %ls", full ? L"on: Dock auto-hides" : L"off: Dock shown");
@@ -2376,36 +2422,86 @@ void App::ApplyGameMode() {
     DLOG(L"dock: game mode %ls", game ? L"on: capture stopped, polling every 5 s" : L"off");
 }
 
-void App::UpdateDockAppBar() {
-    const bool want = hwnd_ && !autoHide_ && dockAppBarEnabled_;
-    if (!want) {
-        if (dockAppBar_) { APPBARDATA a{sizeof(a)}; a.hWnd = hwnd_; SHAppBarMessage(ABM_REMOVE, &a); dockAppBar_ = false; dockAppBarRect_ = {}; DLOG(L"dock: appbar removed"); }
+LONG App::DockPlateTop() const {
+    return windowRect_.top + static_cast<LONG>(std::lround(model_.BaseDockRect().top * scale_));
+}
+
+void App::PublishDockPlateBand() {
+    LONG band = 0;
+    if (dockAppBarEnabled_ && !autoHide_ && !fullscreenApp_) {
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTOPRIMARY), &info))
+            band = std::clamp(info.rcMonitor.bottom - DockPlateTop(), 0L, info.rcMonitor.bottom - info.rcMonitor.top);
+    }
+    if (band == publishedDockBand_) return;
+    if (!band) RemovePropW(hwnd_, docky::geometry::kDockPlateBandProperty);
+    else if (!SetPropW(hwnd_, docky::geometry::kDockPlateBandProperty,
+                       reinterpret_cast<HANDLE>(static_cast<INT_PTR>(band)))) return;
+    publishedDockBand_ = band;
+}
+
+void App::QueueDockAppBarUpdate() {
+    if (dockAppBarEnabled_ && !autoHide_) SetTimer(hwnd_, kTimerDockAppBar, 100, nullptr);
+}
+
+void App::RemoveDockAppBar() {
+    if (!dockAppBar_) return;
+    APPBARDATA data{sizeof(data)};
+    data.hWnd = hwnd_;
+    SHAppBarMessage(ABM_REMOVE, &data);
+    dockAppBar_ = false;
+    dockAppBarRect_ = {};
+    dockAppBarMonitor_ = nullptr;
+    dockAppBarShellPid_ = 0;
+    DLOG(L"dock: appbar removed");
+}
+
+void App::UpdateDockAppBar(bool queryPosition) {
+    PublishDockPlateBand();
+    if (!dockAppBarEnabled_ || autoHide_) {
+        KillTimer(hwnd_, kTimerDockAppBar);
+        RemoveDockAppBar();
         return;
     }
-    MONITORINFO mi{sizeof(mi)};
-    if (!GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTOPRIMARY), &mi)) return;
-    const RectF base = model_.BaseDockRect();
-    const LONG plateTop = windowRect_.top + static_cast<LONG>(std::lround(base.top * scale_));
-    const LONG band = mi.rcMonitor.bottom - plateTop;  // plate + its gap to the screen edge
-    if (band <= 0) return;
-    RECT want_rc{mi.rcMonitor.left, mi.rcMonitor.bottom - band, mi.rcMonitor.right, mi.rcMonitor.bottom};
-    if (dockAppBar_ && EqualRect(&want_rc, &dockAppBarRect_)) return;  // SETPOS changes the work area: only on real change
+    if (fullscreenApp_) return;  // the menu bar temporarily overrides rcWork for true full screen
+    DWORD shellPid = 0;
+    if (const HWND shell = GetShellWindow()) GetWindowThreadProcessId(shell, &shellPid);
+    if (dockAppBar_ && shellPid && dockAppBarShellPid_ && shellPid != dockAppBarShellPid_) {
+        // A new Explorer has lost the old registration. The tray host also broadcasts TaskbarCreated
+        // during normal startup, so that message alone does not identify an Explorer restart.
+        RemoveDockAppBar();
+    }
+    const HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(monitor, &info)) return;
+    if (dockAppBar_ && monitor != dockAppBarMonitor_) RemoveDockAppBar();
+    const LONG plateTop = DockPlateTop();
+    if (plateTop <= info.rcMonitor.top || plateTop >= info.rcMonitor.bottom) return;
+    if (dockAppBar_ && !queryPosition) return;
+    if (!dockAppBar_ && info.rcWork.bottom <= plateTop) return;
+
+    APPBARDATA data{sizeof(data)};
+    data.hWnd = hwnd_;
     if (!dockAppBar_) {
-        APPBARDATA a{sizeof(a)}; a.hWnd = hwnd_; a.uCallbackMessage = kDockAppBarMsg;
-        dockAppBar_ = SHAppBarMessage(ABM_NEW, &a) != FALSE;
+        data.uCallbackMessage = kDockAppBarMsg;
+        dockAppBar_ = SHAppBarMessage(ABM_NEW, &data) != FALSE;
         if (!dockAppBar_) { DLOG(L"dock: appbar registration failed"); return; }
+        dockAppBarMonitor_ = monitor;
+        dockAppBarShellPid_ = shellPid;
     }
-    APPBARDATA a{sizeof(a)}; a.hWnd = hwnd_; a.uEdge = ABE_BOTTOM; a.rc = want_rc;
-    SHAppBarMessage(ABM_QUERYPOS, &a);
-    // A taskbar already reserving the bottom edge pushes our proposal up; keep the band anchored to the screen
-    // edge so the total reserved height is the Dock's (MyDockFinder subtracts the taskbar the same way).
-    a.rc.top = want_rc.top;
-    if (a.rc.bottom <= a.rc.top) {  // the taskbar alone already covers the Dock band
-        SHAppBarMessage(ABM_REMOVE, &a); dockAppBar_ = false; dockAppBarRect_ = want_rc; DLOG(L"dock: appbar not needed (edge already reserved)"); return;
-    }
-    SHAppBarMessage(ABM_SETPOS, &a);
-    dockAppBarRect_ = want_rc;
-    DLOG(L"dock: appbar reserves %ld px (%ld,%ld)-(%ld,%ld)", a.rc.bottom - a.rc.top, a.rc.left, a.rc.top, a.rc.right, a.rc.bottom);
+    data.uEdge = ABE_BOTTOM;
+    data.rc = {info.rcMonitor.left, plateTop, info.rcMonitor.right, info.rcMonitor.bottom};
+    SHAppBarMessage(ABM_QUERYPOS, &data);
+    // The shell can still account for the hidden taskbar while negotiating AppBars. Our
+    // window-management features separately read the plate boundary, even in that case.
+    data.rc.top = plateTop;
+    if (data.rc.bottom <= data.rc.top) { RemoveDockAppBar(); return; }
+    const RECT request = data.rc;
+    if (EqualRect(&request, &dockAppBarRect_)) return;
+    SHAppBarMessage(ABM_SETPOS, &data);
+    dockAppBarRect_ = request;
+    DLOG(L"dock: appbar reserves %ld px; plate top %ld, previous work bottom %ld, approved %ld..%ld",
+         data.rc.bottom - data.rc.top, plateTop, info.rcWork.bottom, data.rc.top, data.rc.bottom);
 }
 
 bool App::RefreshAccessibility() {
@@ -2500,7 +2596,7 @@ void App::Frame() {
                  windowRect_.top+static_cast<LONG>((g.restTop+g.size/2)*scale_),static_cast<LONG>(g.size*scale_));}
     }
 
-    PlaceMinimizedTiles();
+    PlaceMinimizedTiles(frame_);
     // Pull (never wait for) the latest backdrop frame: the simulated source until P0.2's capture.
     BackdropFrame backdrop;
     const RECT wanted = windowRect_;
@@ -2518,12 +2614,12 @@ void App::Frame() {
     scene.icons.resize(items_.size());
     for (size_t i = 0; i < items_.size(); ++i) {
         IconVisual& v = scene.icons[i];
-        v.icon = i < iconBmp_.size() ? iconBmp_[i].Get() : nullptr;
-        v.shadow = i < shadowBmp_.size() ? shadowBmp_[i].Get() : nullptr;
+        v.external = items_[i].isMinimized && dock::minimize::SuppressFallbackTile(items_[i].window);
+        v.icon = !v.external && i < iconBmp_.size() ? iconBmp_[i].Get() : nullptr;
+        v.shadow = !v.external && i < shadowBmp_.size() ? shadowBmp_[i].Get() : nullptr;
         v.shadowPadRatio = i < shadowPad_.size() ? shadowPad_[i] : 0.0f;
         v.running = items_[i].running || IsFinderSlot(items_[i]);  // macOS: Finder is always running, so its dot always shows
         v.separator = items_[i].isSeparator;
-        v.external = items_[i].isMinimized && dock::minimize::SuppressFallbackTile(items_[i].window);
         v.opacity = !dragging_ && static_cast<int>(i) == pressed_ ? 0.6f : (dragging_ && removeOnDrop_ && static_cast<int>(i) == dragFrom_ ? 0.45f : 1.0f);  // dimmed: letting go removes it
         if (ghost && static_cast<int>(i) == dragFrom_) v.opacity = 0.0f;  // drawn by the ghost window instead
         if (items_[i].isDownloads && downloadsOpenBmp_) { v.alt = downloadsOpenBmp_.Get(); v.altBlend = dock::downloads::OpenProgress(); }
@@ -2772,6 +2868,8 @@ void App::OnMouseMove(float x, float y) {
         const int size = std::clamp(resizeStartSize_ + static_cast<int>(std::lround((resizeStartY_ - cursor.y) / scale_)), (std::min)(24, resizeMaxSize_), resizeMaxSize_);
         if (size != static_cast<int>(model_.m.icon)) {
             model_.SetIconSize(static_cast<float>(size));
+            PublishDockPlateBand();
+            QueueDockAppBarUpdate();
             mouseX_=x; mouseY_=y;
             needsFrame_=true; StartAnimating();
         }

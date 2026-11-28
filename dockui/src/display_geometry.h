@@ -2,6 +2,17 @@
 #include <windows.h>
 #include <algorithm>
 namespace docky::geometry {
+inline constexpr wchar_t kDockPlateBandProperty[] = L"DockOver.DockPlateBandPx";
+
+// Preserve stricter Windows work-area reservations while preventing a window from covering the Dock.
+inline RECT LimitWorkAreaToDock(RECT work, const RECT& monitor, LONG plateBand) {
+    if (plateBand > 0 && plateBand < monitor.bottom - monitor.top) {
+        const LONG plateTop = monitor.bottom - plateBand;
+        if (plateTop > work.top) work.bottom = (std::min)(work.bottom, plateTop);
+    }
+    return work;
+}
+
 // Input/output are physical screen pixels. DPI conversion belongs to the caller.
 inline RECT DockOnMonitor(const RECT& monitor,int width,int height){
  const LONG x=monitor.left+(monitor.right-monitor.left-width)/2;

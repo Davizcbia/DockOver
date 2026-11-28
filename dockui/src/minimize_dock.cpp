@@ -17,12 +17,13 @@ namespace {
 constexpr int kBands = 96;                 // Genie bands (thumbnails) while animating; 96 keeps the funnel edge smooth
 constexpr double kMinimizeSeconds = 0.52, kRestoreSeconds = 0.46;
 constexpr UINT_PTR kTimer = 1;
-constexpr UINT kGpuDone = WM_APP + 1;      // genie_gpu: wParam MAKEWPARAM(direction + 1, ok), lParam window
+constexpr UINT kGpuDone = WM_APP + 1;      // genie_gpu: wParam MAKEWPARAM(direction + 1, Result), lParam window
 constexpr wchar_t kClass[] = L"DockyMinimizeOverlay";
 
 struct Entry {
     HWND window = nullptr;
     bool thumbnailVisible = false;
+    bool thumbnailRejected = false;       // a successful capture can still contain only a blank surface
     HTHUMBNAIL tile = nullptr;             // live thumbnail shown in the Dock tile
     std::vector<HTHUMBNAIL> bands;         // Genie bands while animating
     SIZE source{};                         // thumbnail source size
@@ -160,7 +161,13 @@ void Finish(HWND w) {
     auto it = g_entries.find(w); if (it == g_entries.end()) return;
     Entry& e = it->second; DropBands(e);
     const int direction = e.direction; e.direction = 0; e.gpu = false;
-    if (direction > 0) { e.thumbnailVisible=Show(e.tile, FitTile(e), nullptr, 255, true); Raise(); FitOverlay(false); return; }
+    if (direction > 0) {
+        e.thumbnailVisible = !e.thumbnailRejected && Show(e.tile, FitTile(e), nullptr, 255, true);
+        if (e.thumbnailVisible) Raise();
+        else InvalidateRect(g_dock, nullptr, FALSE);
+        FitOverlay(false);
+        return;
+    }
     ShowWindow(w, SW_RESTORE); SetForegroundWindow(w);
     DLOG(L"minimize: restored from the Dock");
     Remove(w, true);
@@ -196,10 +203,10 @@ void Tick() {
     if (!any) KillTimer(g_overlay, kTimer);
 }
 
-// A press on a window's minimize caption button: snapshot it before the button-up minimizes it.
+// Prepare a cover while the window still owns its caption button.
 void OnPress(POINT pt) {
     HWND root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-    if (!g_genie || !root || !Eligible(root)) return;
+    if (!g_genie || g_gameMode || g_covered || !root || !Eligible(root)) return;
     RECT frame{}, visible{}; if (!GetWindowRect(root, &frame)) return;
     if (FAILED(DwmGetWindowAttribute(root, DWMWA_EXTENDED_FRAME_BOUNDS, &visible, sizeof(visible)))) visible = frame;
     const float k = GetDpiForWindow(root) / 96.f;
@@ -207,7 +214,10 @@ void OnPress(POINT pt) {
     DWORD_PTR ht = HTNOWHERE; SendMessageTimeoutW(root, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y), SMTO_ABORTIFHUNG, 30, &ht);
     const LONG bw = static_cast<LONG>(46 * k);
     const bool third = pt.x >= visible.right - 3 * bw && pt.x < visible.right - 2 * bw;  // standard caption: min | max | close
-    if (ht == HTMINBUTTON || (third && ht != HTCLOSE && ht != HTMAXBUTTON)) gpu::Snapshot(root);
+    if (ht == HTMINBUTTON || (third && ht != HTCLOSE && ht != HTMAXBUTTON)) {
+        gpu::PrepareMinimize(root, visible);
+        gpu::Snapshot(root);
+    }
 }
 LRESULT CALLBACK MouseHook(int code, WPARAM w, LPARAM l) {
     if (code == HC_ACTION && w == WM_LBUTTONDOWN && g_overlay) {  // only posts: never slows the pointer
@@ -239,10 +249,14 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (m == kPress) { OnPress(POINT{static_cast<LONG>(static_cast<int>(w)), static_cast<LONG>(static_cast<int>(l))}); return 0; }
     if (m == kGpuDone) {
-        const HWND window = reinterpret_cast<HWND>(l); const int direction = static_cast<int>(LOWORD(w)) - 1; const bool ok = HIWORD(w) != 0;
+        const HWND window = reinterpret_cast<HWND>(l); const int direction = static_cast<int>(LOWORD(w)) - 1;
+        const auto result = static_cast<gpu::Result>(HIWORD(w));
         auto it = g_entries.find(window);
-        if (it == g_entries.end() || !it->second.gpu || it->second.direction != direction) return 0;
-        if (ok || !BeginBands(it->second)) Finish(window);
+        if (it != g_entries.end() && it->second.gpu && it->second.direction == direction) {
+            if (result == gpu::Result::NoFrame) it->second.thumbnailRejected = true;
+            if (result != gpu::Result::Unavailable || !BeginBands(it->second)) Finish(window);
+        }
+        if (result == gpu::Result::Complete) gpu::AcknowledgeHandoff(window, direction);
         return 0;
     }
     if (m == WM_ERASEBKGND) { RECT r{}; GetClientRect(h, &r); FillRect(reinterpret_cast<HDC>(w), &r, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH))); return 1; }
@@ -316,6 +330,14 @@ void Shutdown() {
     if (g_overlay) { DestroyWindow(g_overlay); g_overlay = nullptr; }
 }
 
+void StartPendingGenie(HWND window) {
+    auto it = g_entries.find(window);
+    if (it == g_entries.end() || !it->second.pendingGenie || g_covered || g_gameMode) return;
+    Entry& e = it->second;
+    e.pendingGenie = false;
+    Begin(e, 1);
+}
+
 void SetTileRect(HWND window, const RECT& screen) {
     auto it = g_entries.find(window); if (it == g_entries.end()) return;
     Entry& e = it->second;
@@ -323,10 +345,10 @@ void SetTileRect(HWND window, const RECT& screen) {
     e.tileRect = screen;
     if (e.direction && e.gpu) gpu::SetTile(window, screen);
     if (e.pendingGenie && !Empty(screen)) {
-        e.pendingGenie = false;
-        if (Begin(e, 1)) return;
+        StartPendingGenie(window);
+        if (e.direction) return;
     }
-    if (!e.direction && (changed || !e.thumbnailVisible)) {
+    if (!e.direction && !e.thumbnailRejected && (changed || !e.thumbnailVisible)) {
         e.thumbnailVisible=e.source.cx>0&&e.source.cy>0&&!Empty(screen)&&Show(e.tile,FitTile(e),nullptr,255,true);
         if(e.thumbnailVisible)Raise();
     }
@@ -346,7 +368,7 @@ void Restore(HWND window) {
     if (e.direction) return;
     BOOL animations = FALSE; ANIMATIONINFO ai{sizeof(ai)};
     if (SystemParametersInfoW(SPI_GETANIMATION, sizeof(ai), &ai, 0)) animations = ai.iMinAnimate != 0;
-    if (g_genie && !animations && !Empty(e.tileRect) && Begin(e, -1)) return;
+    if (g_genie && !animations && !e.thumbnailRejected && !Empty(e.tileRect) && Begin(e, -1)) return;
     ShowWindow(window, SW_RESTORE); SetForegroundWindow(window);
     Remove(window, true);
 }
@@ -400,7 +422,10 @@ void KeepAbove() {
     DLOG(L"minimize: tiles were under the Dock; overlay placed above it again");
 }
 
-void SetGenie(bool enabled) { g_genie = enabled; }
+void SetGenie(bool enabled) {
+    g_genie = enabled;
+    OnForeground(nullptr, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow(), OBJID_WINDOW, CHILDID_SELF, 0, 0);
+}
 void SetCovered(bool covered) {
     if (covered == g_covered || !g_overlay) return;
     g_covered = covered;

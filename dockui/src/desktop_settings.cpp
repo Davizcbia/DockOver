@@ -73,7 +73,7 @@ Result Load(const std::wstring& path) {
     }
     if (const auto* section = root.Find("dock")) {
         if (const auto* offset = section->Find("bottomOffsetPercent"); offset && offset->type == dock::json::Value::Type::Number && std::isfinite(offset->number))
-            r.value.dock.bottomOffsetPercent = static_cast<int>(std::lround(std::clamp(offset->number, 0.0, 25.0)));
+            r.value.dock.bottomOffsetPercent = static_cast<float>(std::clamp(offset->number, 0.0, 25.0));
     }
     if(const auto* section=root.Find("dock")) if(const auto* mag=section->Find("magnification");mag&&mag->type==dock::json::Value::Type::Number&&std::isfinite(mag->number))
         r.value.dock.magnification=std::clamp(static_cast<int>(std::lround(mag->number)),0,150);
@@ -196,6 +196,26 @@ Result Load(const std::wstring& path) {
         if (const auto* v = section->Find("hideDesktopIconsWithWidgets"); v && v->type == dock::json::Value::Type::Bool)
             r.value.controlCenter.hideDesktopIconsWithWidgets = v->boolean;
         using Json = dock::json::Value;
+        if (const auto* entries = section->Find("controls"); entries && entries->type == Json::Type::Array) {
+            std::vector<ControlPlacement> controls;
+            std::array<bool, kControlKeys.size()> seen{};
+            for (const auto& entry : entries->array) {
+                const auto* key = entry.Find("id");
+                if (!key || key->type != Json::Type::String) continue;
+                const auto found = std::find(kControlKeys.begin(), kControlKeys.end(), key->string);
+                if (found == kControlKeys.end()) continue;
+                const auto index = static_cast<size_t>(found - kControlKeys.begin());
+                if (seen[index]) continue;
+                seen[index] = true;
+                ControlPlacement control{static_cast<ControlId>(index)};
+                const auto* diameter = entry.Find("diameter");
+                if (IsRoundControl(control.id) && diameter && diameter->type == Json::Type::Number &&
+                    (diameter->number == 44 || diameter->number == 54 || diameter->number == 64))
+                    control.diameter = static_cast<int>(diameter->number);
+                controls.push_back(control);
+            }
+            if (!controls.empty() || entries->array.empty()) r.value.controlCenter.controls = std::move(controls);
+        }
         if (const auto* entries = section->Find("audioOutputs"); entries && entries->type == Json::Type::Array) {
             auto& outputs = r.value.controlCenter.audioOutputs;
             for (const auto& entry : entries->array) {
@@ -215,6 +235,7 @@ Result Load(const std::wstring& path) {
             }
         }
         if(const auto* v=section->Find("lyricsBeat");v&&v->type==dock::json::Value::Type::Bool)r.value.controlCenter.lyricsBeat=v->boolean;
+        if(const auto* v=section->Find("lyricsClassicBackground");v&&v->type==dock::json::Value::Type::Bool)r.value.controlCenter.lyricsClassicBackground=v->boolean;
         if(const auto* v=section->Find("musicSensitivity");v&&v->type==dock::json::Value::Type::Number&&
            v->number>=0&&v->number<=100)r.value.controlCenter.musicSensitivity=static_cast<int>(v->number);
         if(const auto* v=section->Find("musicResponse");v&&v->type==dock::json::Value::Type::Number&&
@@ -230,6 +251,9 @@ Result Load(const std::wstring& path) {
         if (const auto* filter = section->Find("applicationsLaunchpadOnly"); filter && filter->type == dock::json::Value::Type::Bool)
             r.value.appearance.applicationsLaunchpadOnly = filter->boolean;
         if(const auto* lang=section->Find("language");lang&&lang->type==dock::json::Value::Type::String&&(lang->string=="en"||lang->string=="zh-CN"))r.value.appearance.language=lang->string;
+        // An out-of-range glass tint is ignored (the glass stays clear) rather than discarding the whole file.
+        if(const auto* tint=section->Find("glassTint");tint&&tint->type==dock::json::Value::Type::Number&&std::isfinite(tint->number)&&tint->number>=0&&tint->number<=100)
+            r.value.appearance.glassTint=static_cast<int>(std::lround(tint->number));
         if(const auto* order=section->Find("applicationsSort");order&&order->type==dock::json::Value::Type::Number&&(order->number==1||order->number==2))
             r.value.appearance.applicationsSort=static_cast<int>(order->number);
         for(const auto* key:{"settingsScalePercent","applicationsScalePercent"})if(const auto* v=section->Find(key)){
@@ -373,6 +397,11 @@ SaveStatus WriteDockInt(const std::wstring& path,const std::string& key,int valu
  const bool valid=(key=="downloadsCount"&&value>=3&&value<=10)||(key=="bottomOffsetPercent"&&value>=0&&value<=25)||(key=="magnification"&&value>=0&&value<=150)||(key=="iconSizeV2"&&value>=1&&value<=65535)||(key=="statusTileStyle"&&value>=0&&value<=2);
  return valid?WriteScalar(path,"dock",key,std::to_string(value),false):SaveStatus::Invalid;
 }
+SaveStatus WriteDockOffset(const std::wstring& path,float percent){
+ if(!std::isfinite(percent)||percent<0||percent>25)return SaveStatus::Invalid;
+ char text[16];snprintf(text,sizeof(text),"%.2f",percent);
+ return WriteScalar(path,"dock","bottomOffsetPercent",text,false);
+}
 bool ValidStatusCell(const std::wstring& id){
  for(const wchar_t* k:{L"system",L"combo",L"analog",L"date",L"digital",L"control",L"wifi",L"bluetooth",L"sound",L"battery",L"input",L"clock",L"tray"})if(id==k)return true;
  if(id.rfind(L"tray:",0)==0){  // a tray icon kept in the Dock: its tray key "tray:<exe name>#<uid or guid>" (tray_host.h)
@@ -427,6 +456,26 @@ SaveStatus WriteAudioOutputs(const std::wstring& path, const std::vector<AudioOu
     }
     return WriteScalar(path, "controlCenter", "audioOutputs", dock::json::Write(list, 0), 2);
 }
+SaveStatus WriteControlLayout(const std::wstring& path, const std::vector<ControlPlacement>& controls) {
+    using Json = dock::json::Value;
+    Json list;
+    list.type = Json::Type::Array;
+    std::array<bool, kControlKeys.size()> seen{};
+    for (const auto& control : controls) {
+        const auto index = static_cast<size_t>(control.id);
+        if (index >= kControlKeys.size() || seen[index]) return SaveStatus::Invalid;
+        seen[index] = true;
+        auto entry = Json::MakeObject();
+        entry.object.emplace_back("id", Json::MakeString(kControlKeys[index]));
+        if (IsRoundControl(control.id)) {
+            if (control.diameter != 44 && control.diameter != 54 && control.diameter != 64) return SaveStatus::Invalid;
+            entry.object.emplace_back("diameter", Json::MakeNumber(control.diameter));
+        }
+        list.array.push_back(std::move(entry));
+    }
+    return WriteScalar(path, "controlCenter", "controls", dock::json::Write(list, 0), 2);
+}
+
 SaveStatus WriteControlCenterInt(const std::wstring& path,const std::string& key,int value){
  const bool shortcut=key=="shortcutLyrics"||key=="shortcutArtwork"||key=="shortcutDesktop"||key=="shortcutNowPlaying";
  const bool valid=(key=="backdropBlur"&&value>=0&&value<=100)||(shortcut&&value>=0&&value<=0x7FF)||(key=="lyricsOffsetMs"&&value>=-3000&&value<=3000)||(key=="musicSensitivity"&&value>=0&&value<=100)||(key=="musicResponse"&&value>=0&&value<=2)||(key=="musicFps"&&(value==0||value==30||value==60||value==120||value==240));
@@ -437,6 +486,9 @@ SaveStatus WriteApplicationsSort(const std::wstring& path,int order){
 }
 SaveStatus WriteLanguage(const std::wstring& path,const std::string& language){
  return (language=="en"||language=="zh-CN")?WriteScalar(path,"appearance","language",Encode(language),2):SaveStatus::Invalid;
+}
+SaveStatus WriteGlassTint(const std::wstring& path,int percent){
+ return percent>=0&&percent<=100?WriteScalar(path,"appearance","glassTint",std::to_string(percent),false):SaveStatus::Invalid;
 }
 SaveStatus WriteUiScale(const std::wstring& path,const std::string& key,int percent){
  const bool valid=(key=="settingsScalePercent"&&percent>=75&&percent<=125)||(key=="applicationsScalePercent"&&percent>=60&&percent<=120);

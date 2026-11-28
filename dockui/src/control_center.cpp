@@ -49,6 +49,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "backdrop_wgc.h"
@@ -305,9 +306,18 @@ bool ActivateMediaApp(const std::wstring& id) {
 }
 
 enum class Page { Main, Wifi, Bluetooth };
+using settings::ControlId;
+using settings::ControlPlacement;
+constexpr size_t ControlIndex(ControlId id) { return static_cast<size_t>(id); }
+constexpr const wchar_t* kControlNames[] = {
+    L"Wi-Fi", L"Now Playing", L"Bluetooth", L"Airplane Mode", L"Do Not Disturb",
+    L"Battery", L"Stage Manager", L"Display", L"Sound"
+};
+static_assert(ARRAYSIZE(kControlNames) == ControlIndex(ControlId::Count));
 enum class Hit {
     None, WifiToggle, WifiBody, BtToggle, BtBody, Airplane, Focus, Battery, Stage, MediaPrev, MediaPlay, MediaNext, Media, MediaCover,
-    DisplayTitle, DisplaySlider, SoundTitle, SoundSlider, Mute, Back, PageSwitch, Row, OtherNetworks, Settings, ManageOutputs
+    DisplayTitle, DisplaySlider, SoundTitle, SoundSlider, Mute, Back, PageSwitch, Row, OtherNetworks, Settings, ManageOutputs,
+    EditControls, AddControl, EditableControl
 };
 
 struct Module {
@@ -329,6 +339,13 @@ private:
     HRESULT InitGraphics();
     HRESULT ResizeTarget();
     void Layout();
+    float LayoutControls(float top);
+    void RelayoutControls();
+    void ShowControlMenu(Hit hit, int row);
+    void DrawControlEditor(float alpha);
+    int ControlAt(float x, float y) const;
+    const Module& ControlModule(ControlId id) const { return *controlModules_[ControlIndex(id)]; }
+    bool ControlVisible(ControlId id) const { return ControlModule(id).radius > 0; }
     void Place();
     void Frame();
     void Render();
@@ -397,7 +414,7 @@ private:
     RECT anchor_{};
     HWND notify_ = nullptr, previous_ = nullptr;
     UINT notifyMessage_ = 0;
-    float scale_ = 1, W_ = 0, H_ = 0;
+    float monitorScale_ = 1, scale_ = 1, W_ = 0, H_ = 0;
     UINT pxW_ = 0, pxH_ = 0;
     RECT windowRect_{};
     std::unique_ptr<Worker> worker_;
@@ -452,6 +469,15 @@ private:
     std::vector<Module> modules_;  // glass plates of the current page
     // Main-page geometry
     Module wifi_, bt_, media_, airplane_, focus_, stage_, battery_, display_, sound_;
+    const std::array<Module*, ControlIndex(ControlId::Count)> controlModules_{
+        &wifi_, &media_, &bt_, &airplane_, &focus_, &battery_, &stage_, &display_, &sound_
+    };
+    std::wstring controlSettingsPath_;
+    std::vector<ControlPlacement> controls_, savedControls_;
+    Module editControls_, addControl_;
+    bool editingControls_ = false, controlDragging_ = false;
+    int controlDrop_ = -1;
+    float controlPressX_ = 0, controlPressY_ = 0;
     HWND StageDock() const;
     D2D1_RECT_F displayTrack_{}, soundTrack_{}, muteBtn_{}, prevBtn_{}, playBtn_{}, nextBtn_{};
     // Detail-page geometry
@@ -461,7 +487,6 @@ private:
     std::vector<int> rowItem_;                                  // detail rows -> index into st_.networks / st_.btDevices (-1 = placeholder)
     std::vector<std::pair<float, std::wstring>> menuHeaders_;   // section header centre y + text
     std::vector<float> menuSeparators_;                         // hairline y positions
-    float footerY_ = 0;
 
     // Interaction state
     float mx_ = -1, my_ = -1;
@@ -810,10 +835,134 @@ HWND Panel::StageDock() const {
     return FindWindowW(kStageDockWindow, nullptr);
 }
 
+float Panel::LayoutControls(float top) {
+    // Four 64-DIP cells across. A row can contain two circles at most, even when all four cells are free.
+    constexpr int columns = 4;
+    constexpr float stride = kPill + kGap;
+    struct GridRow { unsigned occupied = 0; int circles = 0; };
+    std::array<GridRow, settings::kControlKeys.size() + 1> grid{};
+    int usedRows = 0;
+    for (auto* module : controlModules_) *module = {};
+    for (const auto& control : controls_) {
+        if (control.id == ControlId::Display && !st_.brightness) continue;
+        const bool round = settings::IsRoundControl(control.id);
+        const int width = round ? 1 : (control.id == ControlId::Display || control.id == ControlId::Sound) ? 4 : 2;
+        const int height = control.id == ControlId::Media ? 2 : 1;
+        for (int slot = 0; slot < static_cast<int>(grid.size()) * columns; ++slot) {
+            const int col = slot % columns, row = slot / columns;
+            if (col + width > columns || row + height > static_cast<int>(grid.size()) || (round && grid[row].circles >= 2)) continue;
+            const unsigned mask = ((1u << width) - 1) << col;
+            if ((grid[row].occupied & mask) || (height == 2 && (grid[row + 1].occupied & mask))) continue;
+            for (int i = 0; i < height; ++i) grid[row + i].occupied |= mask;
+            if (round) ++grid[row].circles;
+            const float inset = round ? (kPill - control.diameter) / 2 : 0;
+            const float x = kPadX + col * stride, y = top + row * stride;
+            const Module module{
+                D2D1::RectF(x + inset, y + inset, x + width * stride - kGap - inset, y + height * stride - kGap - inset),
+                round ? control.diameter / 2.f : height == 2 ? 30.f : width == 4 ? 26.f : kPill / 2
+            };
+            *controlModules_[ControlIndex(control.id)] = module;
+            modules_.push_back(module);
+            usedRows = std::max(usedRows, row + height);
+            break;
+        }
+    }
+    const float mb = media_.r.bottom - 26, ml = media_.r.left;
+    prevBtn_ = D2D1::RectF(ml + 14, mb - 16, ml + 50, mb + 16);
+    playBtn_ = D2D1::RectF(ml + 52, mb - 18, ml + 88, mb + 18);
+    nextBtn_ = D2D1::RectF(ml + 90, mb - 16, ml + 126, mb + 16);
+    const auto d = display_.r, s = sound_.r;
+    displayTrack_ = D2D1::RectF(d.left + 40, d.top + 42, d.right - 40, d.top + 46);
+    soundTrack_ = D2D1::RectF(s.left + 40, s.top + 42, s.right - 76, s.top + 46);
+    muteBtn_ = D2D1::RectF(s.right - 52, s.top + 18, s.right - 16, s.top + 54);
+    return top + usedRows * stride;
+}
+
+void Panel::RelayoutControls() {
+    Layout();
+    Place();
+    ResizeTarget();
+    hover_ = Hit::None;
+    needsFrame_ = true;
+}
+
+int Panel::ControlAt(float x, float y) const {
+    for (size_t i = 0; i < controls_.size(); ++i) {
+        const auto id = controls_[i].id;
+        if (!ControlVisible(id)) continue;
+        const auto r = ControlModule(id).r;
+        if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+void Panel::ShowControlMenu(Hit hit, int row) {
+    enum : UINT { Small = 1, Medium, Large, Earlier, Later, Remove, Reset, FirstAdd = 100 };
+    if (outputEditorOpen_) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const auto add = [menu](UINT command, const wchar_t* title, UINT flags = 0) {
+        AppendMenuW(menu, MF_STRING | flags, command, docky::ui::Text(title));
+    };
+    D2D1_RECT_F bounds = addControl_.r;
+    if (hit == Hit::AddControl) {
+        for (size_t i = 0; i < settings::kControlKeys.size(); ++i) {
+            const auto id = static_cast<ControlId>(i);
+            if (id == ControlId::Display && !st_.brightness) continue;
+            if (std::none_of(controls_.begin(), controls_.end(), [id](const auto& entry) { return entry.id == id; }))
+                add(FirstAdd + static_cast<UINT>(i), kControlNames[i]);
+        }
+        if (GetMenuItemCount(menu) > 0) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        add(Reset, L"Restore Default Controls");
+    } else {
+        const auto& control = controls_[row];
+        bounds = ControlModule(control.id).r;
+        if (settings::IsRoundControl(control.id)) {
+            add(Small, L"Small", control.diameter == 44 ? MF_CHECKED : 0);
+            add(Medium, L"Medium", control.diameter == 54 ? MF_CHECKED : 0);
+            add(Large, L"Large", control.diameter == 64 ? MF_CHECKED : 0);
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
+        const auto canMove = [&](int step) {
+            for (int i = row + step; i >= 0 && i < static_cast<int>(controls_.size()); i += step)
+                if (ControlVisible(controls_[i].id)) return true;
+            return false;
+        };
+        add(Earlier, L"Move Earlier", canMove(-1) ? 0 : MF_GRAYED);
+        add(Later, L"Move Later", canMove(1) ? 0 : MF_GRAYED);
+        add(Remove, L"Remove Control");
+    }
+    POINT anchor{static_cast<LONG>(bounds.left * scale_), static_cast<LONG>(bounds.bottom * scale_)};
+    ClientToScreen(hwnd, &anchor);
+    outputEditorOpen_ = true;  // Keep the panel active while a native context menu owns focus.
+    const UINT command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, anchor.x, anchor.y, hwnd, nullptr);
+    DestroyMenu(menu);
+    outputEditorOpen_ = false;
+    if (closeAfterOutputEditor_) { Close(L"toggle"); return; }
+    if (!command) return;
+    if (command >= FirstAdd) controls_.push_back({static_cast<ControlId>(command - FirstAdd)});
+    else if (command == Reset) controls_ = settings::DefaultControls();
+    else if (command == Remove) controls_.erase(controls_.begin() + row);
+    else if (command == Earlier || command == Later) {
+        const int step = command == Earlier ? -1 : 1;
+        for (int i = row + step; i >= 0 && i < static_cast<int>(controls_.size()); i += step) {
+            if (!ControlVisible(controls_[i].id)) continue;
+            std::swap(controls_[row], controls_[i]);
+            row = i;
+            break;
+        }
+    } else controls_[row].diameter = 44 + 10 * (command - Small);
+    if (kbFocus_ == Hit::EditableControl) {
+        kbFocus_ = command == Remove ? Hit::AddControl : Hit::EditableControl;
+        kbRow_ = command == Remove ? -1 : row;
+    }
+    RelayoutControls();
+}
+
 void Panel::Layout() {
     modules_.clear();
     rows_.clear();
-    const float x0 = kPadX, x1 = kPadX + kCol + kGap;
+    const float x0 = kPadX;
     float y = kPadTop;
     if (soundOnly_) {
         const size_t n = std::clamp<size_t>(outputs_.size(), 1, 8);
@@ -826,39 +975,15 @@ void Panel::Layout() {
         settingsRow_=D2D1::RectF(x0+8,footer+4,x0+kWidth-8,footer+36);
         modules_.push_back(sound_);y=sound_.r.bottom;
     } else if (page_ == Page::Main) {
-        wifi_ = {D2D1::RectF(x0, y, x0 + kCol, y + kPill), kPill * 0.5f};
-        media_ = {D2D1::RectF(x1, y, x1 + kCol, y + 2 * kPill + kGap), 30.0f};
-        y += kPill + kGap;
-        bt_ = {D2D1::RectF(x0, y, x0 + kCol, y + kPill), kPill * 0.5f};
-        y += kPill + kGap;
-        constexpr float quickGap = 7.0f, diameter = (kCol - 2 * quickGap) / 3;
-        const auto quick = [&](int column) {
-            const float left = x0 + column * (diameter + quickGap), top = y + (kPill - diameter) * .5f;
-            return Module{D2D1::RectF(left, top, left + diameter, top + diameter), diameter * .5f};
-        };
-        airplane_ = quick(0);
-        focus_ = quick(1);
-        stage_ = quick(2);
-        battery_ = {D2D1::RectF(x1, y, x1 + kCol, y + kPill), kPill * 0.5f};
-        y += kPill + kGap;
-        modules_ = {wifi_, media_, bt_, airplane_, focus_, stage_, battery_};
-        if (st_.brightness) {
-            display_ = {D2D1::RectF(x0, y, x0 + kWidth, y + kPill), 26.0f};
-            displayTrack_ = D2D1::RectF(x0 + 40, y + 42, x0 + kWidth - 40, y + 46);
-            modules_.push_back(display_);
-            y += kPill + kGap;
-        } else {
-            display_ = {};
+        y = LayoutControls(y);
+        if (editingControls_) {
+            addControl_ = {D2D1::RectF(x0, y, x0 + kCol, y + 34), 17};
+            modules_.push_back(addControl_);
         }
-        sound_ = {D2D1::RectF(x0, y, x0 + kWidth, y + kPill), 26.0f};
-        soundTrack_ = D2D1::RectF(x0 + 40, y + 42, x0 + kWidth - 76, y + 46);
-        muteBtn_ = D2D1::RectF(x0 + kWidth - 52, y + 18, x0 + kWidth - 16, y + 54);
-        modules_.push_back(sound_);
-        y += kPill;
-        const float mb = media_.r.bottom - 26;
-        prevBtn_ = D2D1::RectF(x1 + 14, mb - 16, x1 + 50, mb + 16);
-        playBtn_ = D2D1::RectF(x1 + 52, mb - 18, x1 + 88, mb + 18);
-        nextBtn_ = D2D1::RectF(x1 + 90, mb - 16, x1 + 126, mb + 16);
+        editControls_ = {D2D1::RectF(x0 + (editingControls_ ? kCol + kGap : (kWidth - kCol) / 2),
+                                   y, x0 + (editingControls_ ? kWidth : (kWidth + kCol) / 2), y + 34), 17};
+        modules_.push_back(editControls_);
+        y += 34;
     } else {
         const bool wifi = page_ == Page::Wifi;
         const float W = kMenuWidth, y0 = y;
@@ -912,9 +1037,16 @@ void Panel::Layout() {
         modules_.push_back(detail_);
         y = detail_.r.bottom;
     }
-    footerY_ = y + 6;
     W_ = kPadX * 2 + ((page_ != Page::Main && !soundOnly_) ? kMenuWidth : kWidth);
-    H_ = y + kPadBottom;  // blur fade room (no footer caption)
+    H_ = y + kPadBottom;
+    scale_ = monitorScale_;
+    if (page_ == Page::Main && !soundOnly_) {
+        MONITORINFO monitor{sizeof(monitor)};
+        if (GetMonitorInfoW(MonitorFromRect(&anchor_, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            const float height = static_cast<float>(monitor.rcMonitor.bottom - monitor.rcMonitor.top);
+            scale_ = std::min(scale_, height / H_);
+        }
+    }
 }
 
 void Panel::Place() {
@@ -1323,6 +1455,40 @@ void Panel::DrawModuleBase(const Module& m, float a, bool hover, bool press) {
     }
 }
 
+void Panel::DrawControlEditor(float a) {
+    if (editingControls_) {
+        for (size_t i = 0; i < controls_.size(); ++i) {
+            const auto id = controls_[i].id;
+            if (!ControlVisible(id)) continue;
+            const auto& module = ControlModule(id);
+            const auto rounded = D2D1::RoundedRect(module.r, module.radius, module.radius);
+            const int row = static_cast<int>(i);
+            const bool drop = controlDragging_ && controlDrop_ == row && row != pressedRow_;
+            const bool active = pressed_ == Hit::EditableControl && pressedRow_ == row;
+            const bool hot = hover_ == Hit::EditableControl && hoverRow_ == row;
+            if (drop || hot || active) {
+                brush_->SetColor(drop ? Accent(.22f * a) : Ink((active ? .16f : .08f) * a));
+                dc_->FillRoundedRectangle(rounded, brush_.Get());
+            }
+            brush_->SetColor(drop ? Accent(a) : Ink(.28f * a));
+            dc_->DrawRoundedRectangle(rounded, brush_.Get(), drop ? 2.f : 1.f);
+        }
+        DrawModuleBase(addControl_, a, hover_ == Hit::AddControl, pressed_ == Hit::AddControl);
+        CenteredText(L"Add Controls…", rowFmt_.Get(), addControl_.r, a);
+    }
+    DrawModuleBase(editControls_, a, hover_ == Hit::EditControls, pressed_ == Hit::EditControls);
+    const bool saveFailed = editingControls_ && Now() < statusUntil_ && status_ == L"Could Not Save Layout";
+    CenteredText(saveFailed ? L"Could Not Save Layout" : editingControls_ ? L"Done" : L"Edit Controls", rowFmt_.Get(), editControls_.r, a);
+    if (controlDragging_) {
+        const float x = std::clamp(mx_ + 10, kPadX, kPadX + kWidth - 132);
+        const float y = std::clamp(my_ + 13, kPadTop, H_ - 32);
+        const auto badge = D2D1::RectF(x, y, x + 132, y + 26);
+        brush_->SetColor(Surface(a));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(badge, 13, 13), brush_.Get());
+        CenteredText(kControlNames[ControlIndex(controls_[pressedRow_].id)], rowFmt_.Get(), badge, a);
+    }
+}
+
 std::wstring Panel::Describe(Hit h) const {
     switch (h) {
     case Hit::WifiToggle: return ctl::CanToggleRadio(st_.wifiSwitchable,st_.wifiRadio) ? L"Turn Wi-Fi on or off" : L"Wi-Fi switching unavailable — opens Settings";
@@ -1411,6 +1577,7 @@ void Panel::Render() {
     auto pressedOn = [&](Hit h) { return pressed_ == h && hover_ == h; };
     if (page_ == Page::Main) {
         if (!soundOnly_) {
+        if (ControlVisible(ControlId::Wifi)) {
         // Wi-Fi
         DrawModuleBase(wifi_, a, hovered(Hit::WifiBody) || hovered(Hit::WifiToggle), pressedOn(Hit::WifiBody));
         const bool wifiOn = st_.wifiRadio == ctl::Radio::On;
@@ -1418,6 +1585,8 @@ void Panel::Render() {
         CenteredText(L"Wi-Fi", title_.Get(), D2D1::RectF(wifi_.r.left + 58, wifi_.r.top + 13, wifi_.r.right - 10, wifi_.r.top + 32), a);
         const std::wstring wsub = !st_.wifiAdapter || st_.wifiRadio==ctl::Radio::Unavailable ? L"Unavailable" : st_.wifiRadio==ctl::Radio::Unknown ? L"Status Unknown" : !wifiOn ? L"Off" : st_.wifiConnected ? st_.ssid : L"Not Connected";
         CenteredText(wsub, sub_.Get(), D2D1::RectF(wifi_.r.left + 58, wifi_.r.top + 32, wifi_.r.right - 10, wifi_.r.top + 50), a, Ink( 0.62f));
+        }
+        if (ControlVisible(ControlId::Bluetooth)) {
         // Bluetooth
         DrawModuleBase(bt_, a, hovered(Hit::BtBody) || hovered(Hit::BtToggle), pressedOn(Hit::BtBody));
         const bool btOn = st_.btRadio == ctl::Radio::On;
@@ -1426,6 +1595,8 @@ void Panel::Render() {
         std::wstring bsub = st_.btRadio == ctl::Radio::Unavailable ? L"Unavailable" : st_.btRadio==ctl::Radio::Unknown ? L"Status Unknown" : !btOn ? L"Off"
                             : st_.btDevices.empty() ? L"On" : (st_.btDevices.size() == 1 ? st_.btDevices[0] : std::to_wstring(st_.btDevices.size()) + L" devices");
         CenteredText(bsub, sub_.Get(), D2D1::RectF(bt_.r.left + 58, bt_.r.top + 32, bt_.r.right - 10, bt_.r.top + 50), a, Ink( 0.62f));
+        }
+        if (ControlVisible(ControlId::Media)) {
         // Media
         DrawModuleBase(media_, a, false, false);
         if (!st_.artwork) {mediaArtwork_.Reset();mediaArtworkHash_=0;}
@@ -1482,13 +1653,15 @@ void Panel::Render() {
         mediaButton(Hit::MediaPrev, prevBtn_, st_.media && st_.canPrevious);
         mediaButton(Hit::MediaPlay, playBtn_, st_.media && st_.canPlayPause);
         mediaButton(Hit::MediaNext, nextBtn_, st_.media && st_.canNext);
+        }
         // Airplane / Focus (links to Settings: Windows offers no supported switch for apps)
         for (auto [m, g, h] : {std::tuple{airplane_, wchar_t(0xE709), Hit::Airplane}, std::tuple{focus_, wchar_t(0xE708), Hit::Focus}}) {
+            if (m.radius <= 0) continue;
             DrawModuleBase(m, a, hovered(h), pressedOn(h));
-            Glyph(g, 20.0f, D2D1::Point2F((m.r.left + m.r.right) * 0.5f, (m.r.top + m.r.bottom) * 0.5f), a);
+            Glyph(g, m.radius * .86f, D2D1::Point2F((m.r.left + m.r.right) * 0.5f, (m.r.top + m.r.bottom) * 0.5f), a);
         }
-        DrawModuleBase(stage_, a, hovered(Hit::Stage), pressedOn(Hit::Stage));
-        {
+        if (ControlVisible(ControlId::Stage)) {
+            DrawModuleBase(stage_, a, hovered(Hit::Stage), pressedOn(Hit::Stage));
             const auto dock = StageDock();
             const bool on = dock && GetPropW(dock, kStageEnabledProperty);
             const float x = (stage_.r.left + stage_.r.right) * .5f, y = (stage_.r.top + stage_.r.bottom) * .5f;
@@ -1497,14 +1670,19 @@ void Panel::Render() {
                 dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), stage_.radius - 2, stage_.radius - 2), brush_.Get());
             }
             brush_->SetColor(on ? Accent(a) : Ink(dock ? a : .40f * a));
+            const auto originalTransform = D2D1::Matrix3x2F::Scale(k, k, D2D1::Point2F(pivotX, pivotY));
+            const float glyphScale = stage_.radius / 25.f;
+            dc_->SetTransform(D2D1::Matrix3x2F::Scale(glyphScale, glyphScale, D2D1::Point2F(x, y)) * originalTransform);
             for (int i = -1; i <= 1; ++i) {
                 const float top = y + i * 5.5f - 1.5f;
                 dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 10, top, x - 7, top + 3), .7f, .7f), brush_.Get());
             }
             dc_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 3, y - 7, x + 10, y + 7), 2.5f, 2.5f),
                                       brush_.Get(), 1.8f);
+            dc_->SetTransform(originalTransform);
         }
         // Battery (read-only)
+        if (ControlVisible(ControlId::Battery)) {
         DrawModuleBase(battery_, a, hovered(Hit::Battery), pressedOn(Hit::Battery));
         if (st_.battery) {
             DrawBattery(D2D1::Point2F(battery_.r.left + 32,battery_.r.top + 32),a);
@@ -1517,8 +1695,9 @@ void Panel::Render() {
             Text(st_.batteryKnown ? L"No Battery" : L"Battery Unknown", title_.Get(), D2D1::RectF(battery_.r.left + 58, battery_.r.top + 22, battery_.r.right - 10, battery_.r.top + 42), a,
                  Ink( 0.6f));
         }
+        }
         // Display (only when brightness is really adjustable)
-        if (st_.brightness) {
+        if (ControlVisible(ControlId::Display)) {
             DrawModuleBase(display_, a, false, false);
             Text(L"Display", title_.Get(), D2D1::RectF(display_.r.left + 16, display_.r.top + 9, display_.r.right - 16, display_.r.top + 29), a);
             const float v = (dragBrightness_ >= 0 ? dragBrightness_ : st_.brightnessPercent) / 100.0f;
@@ -1527,6 +1706,7 @@ void Panel::Render() {
             Slider(displayTrack_, v, true, a, Hit::DisplaySlider);
         }
         } // ordinary Control Center modules
+        if (soundOnly_ || ControlVisible(ControlId::Sound)) {
         // The standalone sound panel follows the menu-bar layout; the Control Center keeps its compact card.
         DrawModuleBase(sound_, a, false, false);
         Text(L"Sound", title_.Get(), D2D1::RectF(sound_.r.left + 16, sound_.r.top + 9, sound_.r.right - 16, sound_.r.top + 29), a);
@@ -1615,6 +1795,8 @@ void Panel::Render() {
             Text(footerLabel, rowFmt_.Get(),
                  D2D1::RectF(settingsRow_.left + 4, settingsRow_.top, settingsRow_.right - 4, settingsRow_.bottom), a);
         }
+        }
+        if (!soundOnly_) DrawControlEditor(a);
     } else {
         const bool wifi = page_ == Page::Wifi;
         DrawModuleBase(detail_, a, false, false);
@@ -1771,19 +1953,28 @@ Hit Panel::HitTest(float x, float y, int* row) {
         return Hit::None;
     }
     if (page_ == Page::Main) {
+        if (in(editControls_.r)) return Hit::EditControls;
+        if (editingControls_) {
+            if (in(addControl_.r)) return Hit::AddControl;
+            const int index = ControlAt(x, y);
+            if (row) *row = index;
+            return index < 0 ? Hit::None : Hit::EditableControl;
+        }
         if (in(wifi_.r)) return x < wifi_.r.left + 54 ? Hit::WifiToggle : Hit::WifiBody;
         if (in(bt_.r)) return x < bt_.r.left + 54 ? Hit::BtToggle : Hit::BtBody;
+        if (ControlVisible(ControlId::Media)) {
         if (in(prevBtn_)) return Hit::MediaPrev;
         if (in(playBtn_)) return Hit::MediaPlay;
         if (in(nextBtn_)) return Hit::MediaNext;
         if (in(D2D1::RectF(media_.r.left + 10, media_.r.top + 10, media_.r.left + 58, media_.r.top + 58))) return Hit::MediaCover;
         if (in(media_.r)) return Hit::Media;
+        }
         if (in(airplane_.r)) return Hit::Airplane;
         if (in(focus_.r)) return Hit::Focus;
         if (in(stage_.r) && StageDock()) return Hit::Stage;
         if (in(battery_.r)) return Hit::Battery;
         if (st_.brightness && in(display_.r)) return y > display_.r.top + 30 ? Hit::DisplaySlider : Hit::DisplayTitle;
-        if (in(muteBtn_)) return Hit::Mute;
+        if (ControlVisible(ControlId::Sound) && in(muteBtn_)) return Hit::Mute;
         if (in(sound_.r)) return y > sound_.r.top + 30 ? Hit::SoundSlider : Hit::SoundTitle;
         return Hit::None;
     }
@@ -1813,12 +2004,28 @@ std::vector<std::pair<Hit, int>> Panel::FocusOrder() const {
         return o;
     }
     if (page_ == Page::Main) {
-        for (Hit h : {Hit::WifiToggle, Hit::WifiBody, Hit::BtToggle, Hit::BtBody, Hit::MediaPrev, Hit::MediaPlay, Hit::MediaNext,
-                      Hit::Airplane, Hit::Focus, Hit::Battery})
-            o.push_back({h, -1});
-        if (StageDock()) o.push_back({Hit::Stage, -1});
-        if (st_.brightness) o.push_back({Hit::DisplaySlider, -1});
-        if (st_.audio) { o.push_back({Hit::SoundSlider, -1}); o.push_back({Hit::Mute, -1}); }
+        const auto append = [&](std::initializer_list<Hit> hits) {
+            for (Hit hit : hits) o.push_back({hit, -1});
+        };
+        for (size_t i = 0; i < controls_.size(); ++i) {
+            const auto id = controls_[i].id;
+            if (!ControlVisible(id)) continue;
+            if (editingControls_) { o.push_back({Hit::EditableControl, static_cast<int>(i)}); continue; }
+            switch (id) {
+            case ControlId::Wifi: append({Hit::WifiToggle, Hit::WifiBody}); break;
+            case ControlId::Bluetooth: append({Hit::BtToggle, Hit::BtBody}); break;
+            case ControlId::Media: append({Hit::MediaPrev, Hit::MediaPlay, Hit::MediaNext}); break;
+            case ControlId::Airplane: append({Hit::Airplane}); break;
+            case ControlId::Focus: append({Hit::Focus}); break;
+            case ControlId::Battery: append({Hit::Battery}); break;
+            case ControlId::Stage: if (StageDock()) append({Hit::Stage}); break;
+            case ControlId::Display: append({Hit::DisplaySlider}); break;
+            case ControlId::Sound: if (st_.audio) append({Hit::SoundSlider, Hit::Mute}); break;
+            default: break;
+            }
+        }
+        if (editingControls_) append({Hit::AddControl});
+        append({Hit::EditControls});
         return o;
     }
     if(!directDetail_)o.push_back({Hit::Back, -1});
@@ -1853,6 +2060,12 @@ bool Panel::FocusRect(Hit h, int row, D2D1_RECT_F& r) const {
     case Hit::OtherNetworks: r = otherNetworks_; return true;
     case Hit::Settings: r = settingsRow_; return true;
     case Hit::ManageOutputs: r = manageOutputsRow_; return true;
+    case Hit::EditControls: r = editControls_.r; return true;
+    case Hit::AddControl: r = addControl_.r; return true;
+    case Hit::EditableControl:
+        if (row < 0 || row >= static_cast<int>(controls_.size()) || !ControlVisible(controls_[row].id)) return false;
+        r = ControlModule(controls_[row].id).r;
+        return true;
     case Hit::Row:
         if (soundOnly_) {
             if (row < 0 || static_cast<size_t>(row) >= outputs_.size()) return false;
@@ -1902,6 +2115,25 @@ void Panel::SliderAt(Hit which, float x) {
 }
 
 void Panel::Click(Hit h, int row) {
+    if (h == Hit::EditControls) {
+        if (editingControls_ && controls_ != savedControls_ &&
+            settings::WriteControlLayout(controlSettingsPath_, controls_) != settings::SaveStatus::Saved) {
+            status_ = L"Could Not Save Layout";
+            statusUntil_ = Now() + 4.0;
+            SetTimer(hwnd, kTimerStatus, 4000, nullptr);
+            needsFrame_ = true;
+            return;
+        }
+        if (editingControls_) savedControls_ = controls_;
+        editingControls_ = !editingControls_;
+        statusUntil_ = 0;
+        RelayoutControls();
+        return;
+    }
+    if (h == Hit::AddControl || h == Hit::EditableControl) {
+        ShowControlMenu(h, row);
+        return;
+    }
     auto settings = [&](const wchar_t* uri, const wchar_t* label) {
         DLOG(L"cc: open settings %ls", label);
         ctl::OpenUri(uri);
@@ -2078,6 +2310,15 @@ LRESULT Panel::Handle(UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE: {
         mx_ = GET_X_LPARAM(l) / scale_;
         my_ = GET_Y_LPARAM(l) / scale_;
+        if (pressed_ == Hit::EditableControl) {
+            if (!controlDragging_ && std::hypot(mx_ - controlPressX_, my_ - controlPressY_) > 5.f)
+                controlDragging_ = true;
+            if (controlDragging_) {
+                controlDrop_ = ControlAt(mx_, my_);
+                needsFrame_ = true;
+                return 0;
+            }
+        }
         if (pressed_ == Hit::PageSwitch) {  // drag the switch thumb 1:1 (Lab behaviour)
             if (!switchDragging_ && std::fabs(mx_ - switchPressX_) > 4.0f) switchDragging_ = true;
             if (switchDragging_) {
@@ -2115,10 +2356,15 @@ LRESULT Panel::Handle(UINT m, WPARAM w, LPARAM l) {
         my_ = GET_Y_LPARAM(l) / scale_;
         pressed_ = HitTest(mx_, my_, &pressedRow_);
         hover_ = pressed_;
+        hoverRow_ = pressedRow_;
+        if (pressed_ == Hit::EditableControl) {
+            controlPressX_ = mx_;
+            controlPressY_ = my_;
+        }
         if (pressed_ == Hit::None) {  // the window's blur padding is outside the panel: a click there closes, like any outside click
             bool inside = false;
             for (const auto& m : modules_) if (mx_ >= m.r.left && mx_ <= m.r.right && my_ >= m.r.top && my_ <= m.r.bottom) inside = true;
-            if (!inside) { ReleaseCapture(); Close(L"clicked outside (padding)"); return 0; }
+            if (!inside && !editingControls_) { ReleaseCapture(); Close(L"clicked outside (padding)"); return 0; }
         }
         if (pressed_ == Hit::PageSwitch) {
             switchPressX_ = mx_; switchDragging_ = false;
@@ -2138,6 +2384,18 @@ LRESULT Panel::Handle(UINT m, WPARAM w, LPARAM l) {
         const Hit p = pressed_;
         const int prow = pressedRow_;
         const bool wasDragging = dragging_;
+        if (controlDragging_) {
+            const int target = ControlAt(GET_X_LPARAM(l) / scale_, GET_Y_LPARAM(l) / scale_);
+            controlDragging_ = false;
+            pressed_ = Hit::None;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (target >= 0 && target != prow) {
+                std::swap(controls_[prow], controls_[target]);
+                RelayoutControls();
+            }
+            needsFrame_ = true;
+            return 0;
+        }
         if (p == Hit::PageSwitch && switchDragging_) {  // released after dragging: past the middle switches
             switchDragging_ = false; pressed_ = Hit::None; animating_ = needsFrame_ = true;
             if (GetCapture() == hwnd) ReleaseCapture();
@@ -2156,15 +2414,27 @@ LRESULT Panel::Handle(UINT m, WPARAM w, LPARAM l) {
         }
         int row = -1;
         const Hit h = HitTest(GET_X_LPARAM(l) / scale_, GET_Y_LPARAM(l) / scale_, &row);
-        if (h == p && h != Hit::None && h != Hit::SoundSlider && h != Hit::DisplaySlider && (h != Hit::Row || row == prow)) Click(h, row);
+        if (h == p && h != Hit::None && h != Hit::SoundSlider && h != Hit::DisplaySlider &&
+            ((h != Hit::Row && h != Hit::EditableControl) || row == prow)) Click(h, row);
         needsFrame_ = true;
         return 0;
     }
     case WM_CAPTURECHANGED:
+        if (pressed_ == Hit::EditableControl) {
+            pressed_ = Hit::None;
+            controlDragging_ = false;
+            needsFrame_ = true;
+        }
         if (dragging_) {
             dragging_ = false;
             pressed_ = Hit::None;
             worker_->RequestQuery(false);
+        }
+        return 0;
+    case WM_RBUTTONUP:
+        if (editingControls_ && pressed_ == Hit::None) {
+            const int row = ControlAt(GET_X_LPARAM(l) / scale_, GET_Y_LPARAM(l) / scale_);
+            if (row >= 0) ShowControlMenu(Hit::EditableControl, row);
         }
         return 0;
     case WM_MOUSEWHEEL:
@@ -2209,7 +2479,9 @@ LRESULT Panel::Handle(UINT m, WPARAM w, LPARAM l) {
         if ((w == VK_RETURN || w == VK_SPACE) && kbFocus_ != Hit::None && kbFocus_ != Hit::SoundSlider && kbFocus_ != Hit::DisplaySlider) {
             const Hit h = kbFocus_; const int row = kbRow_;
             DLOG(L"cc: keyboard activate %d row %d", static_cast<int>(h), row);
-            if (h != Hit::Mute) { kbFocus_ = Hit::None; kbRow_ = -1; }  // page changes rebuild the focus order
+            if (h != Hit::Mute && h != Hit::EditableControl && h != Hit::AddControl && h != Hit::EditControls) {
+                kbFocus_ = Hit::None; kbRow_ = -1;
+            }
             Click(h, row);
             needsFrame_ = true;
             return 0;
@@ -2219,7 +2491,19 @@ LRESULT Panel::Handle(UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (w == VK_ESCAPE) {
-            if (page_ != Page::Main && !directDetail_) Click(Hit::Back, -1);
+            if (editingControls_) {
+                pressed_ = Hit::None;
+                const bool wasControlDrag = std::exchange(controlDragging_, false);
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (!wasControlDrag) {
+                    controls_ = savedControls_;
+                    editingControls_ = false;
+                    kbFocus_ = Hit::EditControls;
+                    kbRow_ = -1;
+                    RelayoutControls();
+                }
+                needsFrame_ = true;
+            } else if (page_ != Page::Main && !directDetail_) Click(Hit::Back, -1);
             else Close(L"Escape");
         } else if(soundOnly_ && st_.audio && (w==VK_LEFT||w==VK_RIGHT)) {
             dragVolume_=std::clamp((dragVolume_>=0?dragVolume_:st_.volume)+(w==VK_RIGHT?5:-5),0,100);
@@ -2403,6 +2687,10 @@ int Panel::Run(RECT anchor, HWND notify, UINT notifyMessage, bool soundOnly, Pag
         outputPreferences_ = liquid::settings::Load(outputSettingsPath_).value.controlCenter.audioOutputs;
         outputScroll_.SetSpec(docky::motion::tokens::Scroll);
         outputScroll_.SetRest(0.12, 1.0);
+    } else if (!directDetail_) {
+        controlSettingsPath_ = g_settingsPath.empty() ? settings::DefaultPath() : g_settingsPath;
+        savedControls_ = settings::Load(controlSettingsPath_).value.controlCenter.controls;
+        controls_ = savedControls_;
     }
     BOOL animations=TRUE;if(SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animations,0))reducedMotion_=!animations;
     {std::lock_guard<std::mutex> lock(g_anchorMutex);anchor_=g_anchor;above_=g_openAbove;}
@@ -2422,7 +2710,7 @@ int Panel::Run(RECT anchor, HWND notify, UINT notifyMessage, bool soundOnly, Pag
                     anchor.bottom, 10, 10, nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!hwnd) return 1;
     tWindow_ = Ms();
-    scale_ = GetDpiForWindow(hwnd) / 96.0f;
+    monitorScale_ = GetDpiForWindow(hwnd) / 96.0f;
     worker_ = std::make_unique<Worker>(hwnd,soundOnly_);
     if(page_==Page::Wifi)worker_->Post([] { ctl::ScanNetworks(); });
     worker_->RequestQuery(page_==Page::Wifi);

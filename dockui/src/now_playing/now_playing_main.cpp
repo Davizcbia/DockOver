@@ -221,7 +221,7 @@ private:
                     if (key != lastKey) { lastKey = key; thumbTries = 0; }
                     else { next.thumb = prev.thumb; next.thumbW = prev.thumbW; next.thumbH = prev.thumbH; next.thumbHash = prev.thumbHash; }
                     // Players often publish the thumbnail a moment after the title: re-read it a few times.
-                    if (thumbTries < 8 && props.Thumbnail()) { ++thumbTries; DecodeThumb(props, next); }
+                    if (thumbTries < 8 && props.Thumbnail() && DecodeThumb(props, next)) ++thumbTries;  // a placeholder does not count
                     if (!next.thumb && local.cover) {  // the player shows no cover: the one embedded in the file
                         next.thumb = local.cover; next.thumbW = local.coverW; next.thumbH = local.coverH;
                         next.thumbHash = 0x9E3779B97F4A7C15ull ^ (uint64_t(local.coverW) << 32) ^ local.coverH ^ std::hash<std::wstring>{}(local.path);
@@ -241,26 +241,34 @@ private:
         }
     }
 
-    static void DecodeThumb(const winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties& props, Media& out) {
+    // False when the picture is a player's placeholder (not a cover); true otherwise, read or not.
+    static bool DecodeThumb(const winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties& props, Media& out) {
         try {
             using namespace winrt::Windows::Graphics::Imaging;
             auto stream = props.Thumbnail().OpenReadAsync().get();
-            if (stream.Size() > 16 * 1024 * 1024) return;
+            if (stream.Size() > 16 * 1024 * 1024) return true;
             auto decoder = BitmapDecoder::CreateAsync(stream).get();
             const uint32_t w = decoder.PixelWidth(), h = decoder.PixelHeight();
-            if (!w || !h) return;
+            if (!w || !h) return true;
             const float ratio = std::min(1.f, 1024.f / float(std::max(w, h)));
             const uint32_t aw = std::max(1u, uint32_t(w * ratio)), ah = std::max(1u, uint32_t(h * ratio));
             BitmapTransform t; t.ScaledWidth(aw); t.ScaledHeight(ah); t.InterpolationMode(BitmapInterpolationMode::Fant);
             auto bytes = decoder.GetPixelDataAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied, t, ExifOrientationMode::RespectExifOrientation,
                                                    ColorManagementMode::ColorManageToSRgb).get().DetachPixelData();
-            if (bytes.size() != size_t(aw) * ah * 4) return;
+            if (bytes.size() != size_t(aw) * ah * 4) return true;
+            // Apple Music publishes its default "music note" picture (largely transparent) while no track has loaded
+            // yet; shown as artwork it put a see-through note card on the desktop (2026-11-28). Album covers are
+            // opaque, so a picture with more than 10 % clearly transparent pixels is not a cover.
+            size_t clear = 0, sampled = 0;
+            for (size_t i = 3; i < bytes.size(); i += 4 * 3) { ++sampled; if (bytes[i] < 235) ++clear; }
+            if (sampled && clear * 10 > sampled) return false;
             uint64_t hash = 1469598103934665603ull;
             for (uint32_t i = 0; i < bytes.size(); i += 7) { hash ^= bytes[i]; hash *= 1099511628211ull; }
-            if (hash == out.thumbHash) return;
+            if (hash == out.thumbHash) return true;
             out.thumb = std::make_shared<std::vector<uint8_t>>(bytes.begin(), bytes.end());
             out.thumbW = aw; out.thumbH = ah; out.thumbHash = hash;
         } catch (...) {}
+        return true;
     }
 
     // Apple Music for Windows reports that it cannot seek and ignores position requests from the media session. Its
@@ -601,6 +609,7 @@ public:
         float beat = 0;                  // 0..1 beat pulse (audio loopback)
         float flowTime = 0;              // flowing background clock (runs faster with louder music)
         ID2D1Bitmap1* silk = nullptr;    // liquid silk for the lyrics side (shaders/silk.hlsl), when available
+        bool classicBackground = false;  // Settings > Music > Original lyrics background (silk) instead of the cover field
         std::wstring toast;              // short note at the top (lyrics timing)
     };
     enum HitId { None = 0, Prev, Play, Next, Progress, VolumeBar, Close, LyricsButton };
@@ -644,10 +653,15 @@ public:
         fullSafe_ = safe_;
         if (ui.lyricsView && !ui.lyricsFullArt) {  // card layout: blurred backdrop, artwork card left, lyrics right
             if (!top && !ui.wallpaper) DrawEmpty();
-            flowTime_ = ui.flowTime; beat_ = ui.beat;
-            if (under) DrawBackdrop(*under, 1, top ? 1.f : 1 - EaseInOut(mix), ui.time);
-            if (top) DrawBackdrop(*top, 0, under ? EaseInOut(mix) : 1.f, ui.time);
-            if (ui.silk) DrawSilk(ui.silk, 1.f, .40f);  // the liquid flow stays on the lyrics side
+            flowTime_ = ui.flowTime; beat_ = SmoothKick(ui.beat);
+            if (ui.classicBackground) {  // Settings > Music > Original lyrics background: one drifting cover and the silk
+                if (under) DrawBackdrop(*under, 1, top ? 1.f : 1 - EaseInOut(mix), ui.time);
+                if (top) DrawBackdrop(*top, 0, under ? EaseInOut(mix) : 1.f, ui.time);
+                if (ui.silk) DrawSilk(ui.silk, 1.f, .40f);  // the liquid flow stays on the lyrics side
+            } else {  // the cover field (DrawCoverField)
+                if (under) DrawCoverField(*under, 1, top ? 1.f : 1 - EaseInOut(mix));
+                if (top) DrawCoverField(*top, 0, under ? EaseInOut(mix) : 1.f);
+            }
             const D2D1_RECT_F art = LyricsArtRect();
             if (under) DrawCard(*under, art, top ? 1.f : 1 - EaseInOut(mix));
             if (top) DrawCard(*top, art, under ? EaseInOut(mix) : 1.f);
@@ -663,21 +677,29 @@ public:
         // over the extension, which keeps filling everything.
         const float blend = EaseInOut(ui.lyrics && !ui.lyrics->Empty() ? ui.lyricsBlend : 0.f);
         if (blend > 0) safe_.right = safe_.right + (safe_.left + (safe_.right - safe_.left) * .56f - safe_.right) * blend;
-        flowTime_ = ui.flowTime; beat_ = ui.beat;
+        flowTime_ = ui.flowTime; beat_ = SmoothKick(ui.beat);
         if (!top && !ui.wallpaper) DrawEmpty();
-        const float flowInArt = ui.silk ? 0.f : blend;  // without the shader: the older colour blobs
         artRight_ = 0;
-        if (under) DrawArt(*under, 1, top ? 1.f : 1 - EaseInOut(mix), ui.extend, flowInArt);
-        if (top) DrawArt(*top, 0, under ? EaseInOut(mix) : 1.f, ui.extend, flowInArt);
-        // The silk and the veil begin where the sharp artwork ends (its own feathered edge), never over it.
-        const float sideStart = std::clamp(artRight_ > 0 ? artRight_ - W_ * .05f : W_ * .44f, W_ * .30f, W_ * .56f);  // overlaps the artwork's own feathered edge, so there is no seam
-        if (ui.silk && blend > 0) DrawSilk(ui.silk, blend, sideStart / W_);
+        const float underOpacity = top ? 1.f : 1 - EaseInOut(mix), topOpacity = under ? EaseInOut(mix) : 1.f;
+        const float flowInArt = ui.classicBackground && !ui.silk ? blend : 0.f;  // original look without the shader: colour blobs
+        if (under) DrawArt(*under, 1, underOpacity, ui.extend, flowInArt);
+        if (top) DrawArt(*top, 0, topOpacity, ui.extend, flowInArt);
+        // The lyrics side starts where the sharp artwork ends (overlapping its own feathered edge, so there is no seam).
+        // Cover field: the same as the card layout, already dark enough for white lyrics. Original look: the silk and a
+        // dark veil.
+        const float sideStart = std::clamp(artRight_ > 0 ? artRight_ - W_ * .05f : W_ * .44f, W_ * .30f, W_ * .56f);
         if (blend > 0) {
-            ComPtr<ID2D1GradientStopCollection> stops; ComPtr<ID2D1LinearGradientBrush> g;
-            const D2D1_GRADIENT_STOP st[] = {{0, D2D1::ColorF(0, 0, 0, 0)}, {1, D2D1::ColorF(0, 0, 0, .34f * blend)}};
-            dc_->CreateGradientStopCollection(st, 2, &stops);
-            dc_->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({sideStart, 0}, {sideStart + W_ * .2f, 0}), stops.Get(), &g);
-            dc_->FillRectangle(D2D1::RectF(sideStart, 0, W_, H_), g.Get());
+            if (ui.classicBackground) {
+                if (ui.silk) DrawSilk(ui.silk, blend, sideStart / W_);
+                ComPtr<ID2D1GradientStopCollection> stops; ComPtr<ID2D1LinearGradientBrush> g;
+                const D2D1_GRADIENT_STOP st[] = {{0, D2D1::ColorF(0, 0, 0, 0)}, {1, D2D1::ColorF(0, 0, 0, .34f * blend)}};
+                dc_->CreateGradientStopCollection(st, 2, &stops);
+                dc_->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({sideStart, 0}, {sideStart + W_ * .2f, 0}), stops.Get(), &g);
+                if (g) dc_->FillRectangle(D2D1::RectF(sideStart, 0, W_, H_), g.Get());
+            } else {
+                if (under) DrawFieldSide(*under, 1, blend * underOpacity, sideStart);
+                if (top) DrawFieldSide(*top, 0, blend * topOpacity, sideStart);
+            }
             const float left = fullSafe_.left + (fullSafe_.right - fullSafe_.left) * .58f + 24 * scale_;
             DrawLyrics(ui, left, std::min(W_ * .40f, fullSafe_.right - left - 48 * scale_), blend);
         }
@@ -831,6 +853,102 @@ private:
         DrawBlurred(ext); lastBlur_[slot] = ext;
         brush_->SetColor(D2D1::ColorF(0, 0, 0, .30f)); dc_->FillRectangle(D2D1::RectF(0, 0, W_, H_), brush_.Get());
         if (opacity < 1) dc_->PopLayer();
+    }
+    // Lyrics background, card layout (measured against LyricsBlossom on the same cover, 2026-11-28: its background
+    // keeps the cover's hue, is about 0.64x as bright and 1.8x as saturated, and is far smoother than our single
+    // blurred cover). Four copies of the artwork, each larger than the screen, turn slowly about different centres in
+    // alternating directions on a 1/kDown canvas; the canvas is then blurred very wide, saturated and darkened, so the
+    // cover's own light and dark areas drift past as large soft patches. The music clock (flowTime_) turns them, so
+    // loud passages move faster; beats swell the copies a little.
+    struct CoverField { ComPtr<ID2D1Bitmap1> canvas; ComPtr<ID2D1Effect> border, blur, crop, saturate, tone; UINT w = 0, h = 0; };
+    CoverField field_[2];
+    static constexpr float kFieldSigma = 34.f, kFieldSaturation = 2.9f, kFieldBrightness = .54f, kFieldLift = .03f;
+    static constexpr float kBeatPush = .07f, kBeatTurn = .14f, kBeatSwell = .09f;  // canvas fraction, radians, scale
+    // The beat pulse rises in one frame; the cover field's kick builds over ~40 ms instead (LyricsBlossom's motion peaks
+    // 50-100 ms after the kick), and follows the pulse's own decay down. The first frame (and a snapshot) takes it as is.
+    float SmoothKick(float target) {
+        const double now = Now(), dt = kickAt_ > 0 ? std::clamp(now - kickAt_, 0.0, .1) : -1;
+        kickAt_ = now;
+        if (dt < 0 || target <= beat_) return target;
+        return beat_ + (target - beat_) * float(1 - std::exp(-dt / .04));
+    }
+    ID2D1Image* CoverFieldImage(int slot, ID2D1Bitmap1* image) {
+        auto& f = field_[slot];
+        const UINT w = std::max(8u, UINT(std::ceil(W_ / kDown))), h = std::max(8u, UINT(std::ceil(H_ / kDown)));
+        if (!f.canvas || f.w != w || f.h != h) {
+            f.canvas.Reset(); f.w = w; f.h = h;
+            const auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            if (FAILED(dc_->CreateBitmap(D2D1::SizeU(w, h), nullptr, 0, &props, &f.canvas))) return nullptr;
+        }
+        if (!f.tone) {
+            if (FAILED(dc_->CreateEffect(CLSID_D2D1Border, &f.border)) || FAILED(dc_->CreateEffect(CLSID_D2D1GaussianBlur, &f.blur)) ||
+                FAILED(dc_->CreateEffect(CLSID_D2D1Crop, &f.crop)) || FAILED(dc_->CreateEffect(CLSID_D2D1Saturation, &f.saturate)) ||
+                FAILED(dc_->CreateEffect(CLSID_D2D1ColorMatrix, &f.tone))) { f.tone.Reset(); return nullptr; }
+            f.border->SetValue(D2D1_BORDER_PROP_EDGE_MODE_X, D2D1_BORDER_EDGE_MODE_MIRROR);
+            f.border->SetValue(D2D1_BORDER_PROP_EDGE_MODE_Y, D2D1_BORDER_EDGE_MODE_MIRROR);
+            f.blur->SetInputEffect(0, f.border.Get());
+            f.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
+            f.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, kFieldSigma);
+            f.crop->SetInputEffect(0, f.blur.Get());
+            // One colour matrix: saturation about Rec. 709 luma (the Saturation effect stops at 2), then brightness, plus
+            // a small lift so the darkest patches stay coloured instead of going black. Rows are inputs, columns outputs.
+            f.tone->SetInputEffect(0, f.crop.Get());
+            const float s = kFieldSaturation, k = kFieldBrightness, lift = kFieldLift, luma[3] = {.2126f, .7152f, .0722f};
+            float m[3][3];
+            for (int in = 0; in < 3; ++in) for (int out = 0; out < 3; ++out) m[in][out] = k * (luma[in] * (1 - s) + (in == out ? s : 0.f));
+            f.tone->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1::Matrix5x4F(m[0][0], m[0][1], m[0][2], 0, m[1][0], m[1][1], m[1][2], 0,
+                                                                                 m[2][0], m[2][1], m[2][2], 0, 0, 0, 0, 1, lift, lift, lift, 0));
+            f.tone->SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, TRUE);
+        }
+        // The copies: centre (fraction of the canvas), side (of its long side), turn rate (radians per flow unit), phase.
+        // Rates set so the background changes about as fast as LyricsBlossom's at a typical music level (flow clock
+        // ~0.24 units/s): one turn takes about 30-50 s.
+        struct Copy { float cx, cy, side, rate, phase; };
+        static const Copy copies[] = {{.22f, .28f, 1.15f, .80f, 0.f}, {.80f, .25f, 1.00f, -.64f, 1.7f}, {.28f, .80f, 1.05f, .52f, 3.1f}, {.76f, .74f, 1.20f, -.92f, 4.6f}};
+        const auto ps = image->GetPixelSize();
+        const float big = float(std::max(w, h)), t = flowTime_;
+        ComPtr<ID2D1Image> previous; dc_->GetTarget(&previous);
+        D2D1_MATRIX_3X2_F transform; dc_->GetTransform(&transform);
+        dc_->SetTarget(f.canvas.Get());
+        dc_->SetTransform(D2D1::Matrix3x2F::Identity());
+        dc_->Clear(D2D1::ColorF(0, 0, 0, 1));
+        // Beats (beat_: instant rise, ~0.18 s decay) kick every copy outward from the centre, a little further round and
+        // larger, so the background jumps on each kick and settles, as LyricsBlossom's does (its motion doubles for
+        // ~150 ms after a kick; brightness and colour do not pulse). kBeatPush/kBeatTurn/kBeatSwell set the size.
+        const float kick = std::clamp(beat_, 0.f, 1.f);
+        for (const auto& c : copies) {
+            const float side = big * c.side * (1 + kBeatSwell * kick), s = side / float(std::max(ps.width, ps.height));
+            const float degrees = (c.phase + c.rate * t + (c.rate > 0 ? kBeatTurn : -kBeatTurn) * kick) * 57.2957795f;
+            const float dx = c.cx - .5f, dy = c.cy - .5f, len = std::max(.01f, std::sqrt(dx * dx + dy * dy));
+            const float px = (c.cx + kBeatPush * kick * dx / len) * w, py = (c.cy + kBeatPush * kick * dy / len) * h;
+            dc_->SetTransform(D2D1::Matrix3x2F::Translation(-float(ps.width) * .5f, -float(ps.height) * .5f) * D2D1::Matrix3x2F::Scale(s, s) *
+                              D2D1::Matrix3x2F::Rotation(degrees) * D2D1::Matrix3x2F::Translation(px, py));
+            dc_->DrawBitmap(image, D2D1::RectF(0, 0, float(ps.width), float(ps.height)), .9f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr);
+        }
+        dc_->SetTarget(previous.Get());
+        dc_->SetTransform(transform);
+        f.border->SetInput(0, f.canvas.Get());
+        f.crop->SetValue(D2D1_CROP_PROP_RECT, D2D1::Vector4F(-2, -2, float(w) + 2, float(h) + 2));  // margin: no dark rim when scaled up
+        ComPtr<ID2D1Image> out; f.tone->GetOutput(&out);
+        return out.Get();  // owned by the effect
+    }
+    void DrawCoverField(const Art& art, int slot, float opacity) {
+        ID2D1Image* field = CoverFieldImage(slot, art.Image());
+        if (!field) { DrawBackdrop(art, slot, opacity, flowTime_); return; }
+        if (opacity < 1) dc_->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_ALIASED, D2D1::IdentityMatrix(), opacity), nullptr);
+        DrawBlurred(field); lastBlur_[slot] = field;
+        if (opacity < 1) dc_->PopLayer();
+    }
+    // Borderless layout with lyrics: the cover field on the lyrics side, from `start` (window x) to the right edge,
+    // fading in over a quarter of the width so the artwork side melts into it.
+    void DrawFieldSide(const Art& art, int slot, float opacity, float start) {
+        ID2D1Image* field = opacity > 0 ? CoverFieldImage(slot, art.Image()) : nullptr;
+        if (!field) return;
+        const D2D1_RECT_F area{start, 0, W_, H_};
+        silkFade_->SetStartPoint(D2D1::Point2F(start, 0)); silkFade_->SetEndPoint(D2D1::Point2F(start + W_ * .25f, 0));
+        dc_->PushLayer(D2D1::LayerParameters1(area, nullptr, D2D1_ANTIALIAS_MODE_ALIASED, D2D1::IdentityMatrix(), opacity, silkFade_.Get()), nullptr);
+        DrawBlurred(field);
+        dc_->PopLayer();
     }
     // The artwork as a card: rounded corners and a soft shadow.
     void DrawCard(const Art& art, D2D1_RECT_F box, float opacity) {
@@ -1339,6 +1457,7 @@ private:
     ComPtr<ID2D1GradientStopCollection> featherStops_; ComPtr<ID2D1LinearGradientBrush> featherBrush_, featherBrushV_;
     D2D1_RECT_F safe_{}, fullSafe_{};
     float flowTime_ = 0, beat_ = 0;
+    double kickAt_ = 0;  // SmoothKick: time of the previous frame
     ComPtr<ID2D1LinearGradientBrush> silkFade_; ComPtr<ID2D1Effect> silkBorder_, silkBlur_, silkCrop_;
     ComPtr<IDWriteTextFormat> title_, artist_, timeL_, timeR_, clock_, date_, pill_;
     std::vector<LyricLayout> layouts_; std::vector<BlurFx> blurPool_; D2D1_RECT_F lyricsColumn_{}; float lyricsStep_ = 60;
@@ -1378,7 +1497,7 @@ public:
     int Run(HINSTANCE inst) {
         config_ = LoadConfig(); ReadSharedSettings();
         if (!gpu_.Init() || !scene_.Init(gpu_.device.Get())) return 1;
-        if (!silk_.Init(gpu_.device.Get())) Log(L"silk shader unavailable; colour blobs instead");
+        // (The silk shader is no longer used: the lyrics background is the cover field.)
         POINT pt; GetCursorPos(&pt);
         MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
         const RECT rc = mi.rcMonitor;
@@ -1405,7 +1524,6 @@ public:
     int RunWallpaper(HINSTANCE inst, const std::wstring& testImage, const std::wstring& testLyrics = {}) {
         wallpaper_ = true; config_ = LoadConfig(); ReadSharedSettings();
         if (!gpu_.Init() || !scene_.Init(gpu_.device.Get())) return 1;
-        silk_.Init(gpu_.device.Get());
         WNDCLASSEXW cc{sizeof(cc)}; cc.lpfnWndProc = Proc; cc.hInstance = inst; cc.lpszClassName = kWallCtlClass; RegisterClassExW(&cc);
         ctl_ = CreateWindowExW(0, kWallCtlClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, this);
         if (!AttachToDesktop(inst)) { Log(L"wallpaper: desktop window not found"); return 1; }
@@ -1467,11 +1585,13 @@ public:
             ui.lyricTimeMs = lyricTimeMs; ui.lyricsActive = lyr.LineAt(ui.lyricTimeMs);
             ui.lyricsPos = float(std::max(0, ui.lyricsActive)); ui.clock = false;
         }
-        if (ui.lyricsView && !art->palette.empty() && silk_.Init(gpu_.device.Get()))
-        {   // test hooks: DOCKY_SILK_TIME / DOCKY_SILK_TWIST pick the flow time and beat twist of the snapshot
-            wchar_t v[32]{}; const float st = GetEnvironmentVariableW(L"DOCKY_SILK_TIME", v, 32) ? float(_wtof(v)) : 12.f;
-            const float tw = GetEnvironmentVariableW(L"DOCKY_SILK_TWIST", v, 32) ? float(_wtof(v)) : 0.f;
-            ui.silk = silk_.Render(scene_.Dc(), UINT(w * .56f / 2), h / 2, st, tw, art->palette);
+        {   // test hook: DOCKY_FLOW_TIME sets the music clock (the cover field's turn) of the snapshot
+            wchar_t v[32]{}; if (GetEnvironmentVariableW(L"DOCKY_FLOW_TIME", v, 32)) ui.flowTime = float(_wtof(v));
+            if (GetEnvironmentVariableW(L"DOCKY_BEAT", v, 32)) ui.beat = float(_wtof(v));  // and the beat pulse (0..1)
+            if (GetEnvironmentVariableW(L"DOCKY_CLASSIC", v, 32) && _wtoi(v)) {  // the original background (silk at flow time 12)
+                ui.classicBackground = true;
+                if (ui.lyricsView && !art->palette.empty() && silk_.Init(gpu_.device.Get())) ui.silk = silk_.Render(scene_.Dc(), UINT(w * .56f / 2), h / 2, 12.f, 0.f, art->palette);
+            }
         }
         scene_.Dc()->SetTarget(floating ? colors_.Bitmap() : target.Get());
         scene_.Dc()->BeginDraw();
@@ -1561,6 +1681,7 @@ private:
             localTags_ = loaded.value.controlCenter.localMusicTags;
             if (media_) media_->SetLocalTags(localTags_);
             lyricsBeat_ = loaded.value.controlCenter.lyricsBeat;
+            classicBg_ = loaded.value.controlCenter.lyricsClassicBackground;
             lyricsOffsetMs_ = loaded.value.controlCenter.lyricsOffsetMs;
             const int globalCap = loaded.value.performance.animationFps;
             const int musicCap = loaded.value.controlCenter.musicFps;
@@ -2318,13 +2439,15 @@ private:
         const double consumed = Now();
         musicTraceEvent_ = {};
         ui.beat = SampleMusic(consumed);
-        ui.flowTime = flowClock_;
+        ui.flowTime = flowClock_; ui.classicBackground = classicBg_;
         if (!wallpaper_ && Now() < toastUntil_) ui.toast = toast_;
         ui.time = wallpaper_ ? 0.f : float(Now() - opened_);  // no backdrop drift on the desktop (no frame every refresh)
         if (ui.lyricsView) ui.clock = false;
         auto* dc = scene_.Dc();
-        // Liquid silk for the lyrics side, rendered before Direct2D starts (half resolution of the widest screen).
-        if (ui.lyricsView && lyricsBeat_ && cur_ && !cur_->palette.empty() && silk_.Ready()) {
+        // Original lyrics background only: the liquid silk for the lyrics side, rendered before Direct2D starts (half
+        // resolution of the widest screen). The shader is compiled the first time it is needed.
+        if (classicBg_ && !silkTried_) { silkTried_ = true; if (!silk_.Init(gpu_.device.Get())) Log(L"silk shader unavailable; colour blobs instead"); }
+        if (classicBg_ && ui.lyricsView && lyricsBeat_ && cur_ && !cur_->palette.empty() && silk_.Ready()) {
             UINT sw = W_, sh = H_;
             if (wallpaper_) { sw = sh = 0; for (const auto& m : monitors_) { sw = std::max<UINT>(sw, UINT(m.screen.right - m.screen.left)); sh = std::max<UINT>(sh, UINT(m.screen.bottom - m.screen.top)); } }
             ui.silk = silk_.Render(dc, std::max<UINT>(64, UINT(sw * .56f / 2)), std::max<UINT>(64, sh / 2), flowClock_, std::min(1.f, musicTwist_.value), cur_->palette);
@@ -2413,7 +2536,7 @@ private:
     const bool musicTrace_ = GetEnvironmentVariableW(L"DOCKY_MUSIC_TIMING", nullptr, 0) != 0;
     double lastMusicSample_ = 0, musicResetAt_ = 0;
     float flowClock_ = 0;
-    bool lyricsBeat_ = true;
+    bool lyricsBeat_ = true, classicBg_ = false, silkTried_ = false;
     int lyricsOffsetMs_ = 300, trackLyricOffsetMs_ = 0;
     double lastBeatFrame_ = 0, toastUntil_ = 0;
     std::wstring toast_;

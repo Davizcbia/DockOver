@@ -188,8 +188,18 @@ void Combo(Painter& p, D2D1_POINT_2F c, float s, const State& st) {
     };
     if (gap > 0.f) { segment(from, top - gap, from + done); segment(top + gap, to, top + gap + (done - left)); }
     else segment(from, to, from + done);
-    // The gap's content, centred on the ring line at the top.
-    const D2D1_POINT_2F mid = D2D1::Point2F(rc.x, rc.y - r);
+    // The gap's content, centred on the ring line at the top. The ring line lies just inside the item's top edge, so
+    // content centred on it rose past that edge and lost its top when magnified ("100" and the bolt, about 3 % of
+    // the cell). Where the ink would cross the edge (less a hairline of air), the content moves down by the excess;
+    // it stays in the gap, which is sized by width only.
+    D2D1_POINT_2F mid = D2D1::Point2F(rc.x, rc.y - r);
+    if (content > 0.f) {
+        const float cell = s / 1.28f;  // Draw passes s = 1.28 x the cell side
+        const float limit = c.y - cell / 2 + 0.015f * cell;
+        const float inkHalf = capRatio > 0.f ? capRatio * textSize / 2 : (std::max)(boltH, 0.72f * textSize) / 2;
+        const float inkCentre = capRatio > 0.f ? mid.y + baseRatio * textSize - capRatio * textSize / 2 : mid.y;
+        if (inkCentre - inkHalf < limit) mid.y += limit - (inkCentre - inkHalf);
+    }
     float x = mid.x - content / 2;
     const float boltY = matchDigits ? mid.y + baseRatio * textSize - capRatio * textSize / 2 : mid.y;  // the digits' ink centre
     if (bolt) { p.White(1.f); Bolt(p, D2D1::Point2F(x + boltW / 2, boltY), boltH); x += boltW + spacing; }

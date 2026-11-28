@@ -29,6 +29,7 @@
 #include <algorithm>
 #include "liquid_build_id.h"
 #include "game_compat.h"
+#include "glass_clarity.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <commdlg.h>
@@ -85,6 +86,10 @@ bool RefreshAccessibility(){
 ComPtr<IDWriteFactory> writeFactory; ComPtr<IDWriteTextFormat> normal,fontSmall,heading,caption,categoryIcons,sidebarLabel,sidebarSelected,centerSmall,trailingSmall;
 constexpr float SettingsWindowRadius=24.f,SettingsCardRadius=12.f;
 int menuScalePercent=100,settingsUiPercent=90,applicationsUiPercent=80,activeSizeSlider=0,menuKeyboardControl=0,menuDragStart=100;bool menuSliderDragging=false;float menuSliderGrab=0;
+// Appearance > Liquid Glass (glass_clarity.h): its card sits under the Appearance card; everything below moves down by
+// kAppearanceShift. appearanceKeyboard 11 is its slider (Tab order 0-2, 11, 3-10).
+constexpr int kGlassTintSlider=11; int glassTint=0;
+constexpr float kGlassCardTop=242.f,kGlassCardHeight=384.f,kAppearanceShift=kGlassCardHeight+12.f;
 int selected=0, dockKeyboardRow=-2, densityKeyboardControl=0, workshopKeyboardControl=0;
 dock::LocalGlassOverlay* drawingLocalGlass=nullptr;
 float switchPointerX=0.f,switchPointerY=0.f;
@@ -166,7 +171,7 @@ constexpr int kFrameCaps[5] = {30, 60, 120, 240, 0};
 D2D1_RECT_F FrameCapButton(int row,int i,float left,float right){const float width=(right-left-32-4*8)/5,top=liquid::design::settings::CardTop+178+62+row*64;const float x=left+16+i*(width+8);return D2D1::RectF(x,top,x+width,top+28);}
 void BeginSwitchPress(HWND h,int id,bool down){const auto now=docky::vblank::AnimationMillis();const float current=visualSwitch==id?PressAmount(now):0.f;visualSwitch=id;pressFrom=down?current:std::max(current,.55f);pressTo=down?1.f:0.f;pressStart=now;SetTimer(h,4,4,nullptr);}
 
-int recordingShortcut=-1;int shortcutValues[4]={0x34C,0x34D,0x344,0x34E};int chromeHover=-1,chromePressed=-1;bool chromeTracking=false;bool keyboardFocusVisible=false;int switchPressed=-1; float scale=1; bool diagnostics=false, iconMask=true, autoHide=false, hideSnap=false, genie=false, gameCompatibility=false, lowLatencyGlass=false, menuBarOn=true, menuBarThemeGradient=true, dlVertical=false, dlPreview=true, launchDesktop=false, loginItem=false; liquid::settings::Launchpad density; bool mediaArtworkBackground=false, musicWallpaper=false, wallpaperAvoidBars=true, wallpaperLyrics=true, lyricsFullArtwork=true, lyricsAutoReturn=true, lyricsBeat=true, shortcutsLoaded=false; int lyricsOffsetMs=300; bool animatedArtwork=true, lyricsDoubleClickSeek=true, keepArtworkWhenPaused=false, localMusicTags=true, hideIconsWithWidgets=true, captureNotifications=false, hideSystemNotifications=true; int ncBlur=20, ncFade=100, ncShade=30, gradientOpacity=90, gradientLength=100; int ccBlur=60, dlCount=6, dockMagnification=126; std::wstring settingsPath;
+int recordingShortcut=-1;int shortcutValues[4]={0x34C,0x34D,0x344,0x34E};int chromeHover=-1,chromePressed=-1;bool chromeTracking=false;bool keyboardFocusVisible=false;int switchPressed=-1; float scale=1; bool diagnostics=false, iconMask=true, autoHide=false, hideSnap=false, genie=false, gameCompatibility=false, lowLatencyGlass=false, menuBarOn=true, menuBarThemeGradient=true, dlVertical=false, dlPreview=true, launchDesktop=false, loginItem=false; liquid::settings::Launchpad density; bool mediaArtworkBackground=false, musicWallpaper=false, wallpaperAvoidBars=true, wallpaperLyrics=true, lyricsFullArtwork=true, lyricsAutoReturn=true, lyricsBeat=true, lyricsClassic=false, shortcutsLoaded=false; int lyricsOffsetMs=300; bool animatedArtwork=true, lyricsDoubleClickSeek=true, keepArtworkWhenPaused=false, localMusicTags=true, hideIconsWithWidgets=true, captureNotifications=false, hideSystemNotifications=true; int ncBlur=20, ncFade=100, ncShade=30, gradientOpacity=90, gradientLength=100; int ccBlur=60, dlCount=6, dockMagnification=126; std::wstring settingsPath;
 liquid::settings::Revision revision;
 struct ShellTaskbarState { bool known=false, autoHide=false; int windows=0, visible=0; bool operator==(const ShellTaskbarState&) const = default; } taskbarState;
 BOOL CALLBACK CountShellTaskbar(HWND window,LPARAM value){
@@ -312,6 +317,7 @@ void DrawFormText(const FormRow& row,const wchar_t* title,const wchar_t* detail,
 constexpr int kStagePerspectiveSwitch=53;
 constexpr int kStagePerspectiveRow=5;
 constexpr int kGpuSwitch=54;
+constexpr int kClassicLyricsSwitch=63;  // Music > Original lyrics background
 constexpr int kLockIconsSwitch=60,kNetSpeedSwitch=61,kTemperatureSwitch=62;  // 2026-11-27: Dock icon lock, menu bar sensors
 constexpr int kLockIconsRow=kStagePerspectiveRow+1;
 constexpr int kGpuRow=kLockIconsRow+1;
@@ -374,6 +380,7 @@ FormSpec SpecFor(int id){switch(id){
  case 50:return {L"Keep artwork when paused",L"Paused music keeps its album cover and lyrics on screen. When off, they fade out a few seconds after pausing."};
  case 51:return {L"Match local music files",L"For a song file such as an MP3, read its title and artist (tags or file name) to find the cover and lyrics. Uses the file's own cover and an .lrc file next to it when there is one."};
  case 52:return {L"Hide desktop icons too",L"The Hide DockOver Desktop shortcut also hides the Windows desktop icons, and shows them again with the widgets."};
+ case kClassicLyricsSwitch:return {L"Original lyrics background",L"The earlier look: one drifting, blurred cover with flowing silk behind the lyrics. Off: the cover field, slowly turning copies of the artwork that jump on the beat."};
  case 38:return {L"Flow with the music",L"Behind the lyrics, the album artwork's colours flow and move with the music, faster when it is loud and swelling on the beat. The music is read from what your speakers play; nothing is recorded or sent."};
  case 39:return {L"Lyrics timing",L"Shows the lyrics earlier (+) or later (-) when they run behind or ahead of the music. In full-screen Now Playing, [ and ] adjust it while you listen."};
  case 53:return {L"Music response",L"Controls how quickly the visuals react to music."};
@@ -394,7 +401,7 @@ SizeSliderSpec SizeSpec(int index);
 constexpr float MenuSizeRowHeight=72.f;
 FormRow CcBlurRow(float left,float right){return MeasureFormRow(80,left,right,L"Adjust how strongly the desktop behind Control Center is blurred. 0% turns it off.",106);}
 FormRow FormFor(int id,float left,float right){float top=80;switch(id){
- case kLaunchpadOnlySwitch:top=834;break;
+ case kLaunchpadOnlySwitch:top=834+kAppearanceShift;break;
  case 3:case 4:case 5:top=TaskbarPreferencesTop();for(int i=3;i<id;++i)top=MeasureFormRow(top,left,right,SpecFor(i).detail).bottom;break;
  case 9:top=80+DensityCardHeight()+12;break;
  case 13:top=FormFor(9,left,right).bottom+12;break;
@@ -425,7 +432,8 @@ FormRow FormFor(int id,float left,float right){float top=80;switch(id){
  case 33:top=FormFor(32,left,right).bottom;break;
  case 45:top=FormFor(33,left,right).bottom;break;
  case 38:top=FormFor(45,left,right).bottom;break;
- case 39:top=FormFor(38,left,right).bottom;break;
+ case kClassicLyricsSwitch:top=FormFor(38,left,right).bottom;break;
+ case 39:top=FormFor(kClassicLyricsSwitch,left,right).bottom;break;
  case 30:top=FormFor(39,left,right).bottom;break;
  case 34:top=FormFor(30,left,right).bottom+12;break;
  case 35:case 36:case 37:top=FormFor(id-1,left,right).bottom;break;
@@ -660,7 +668,7 @@ bool RefreshTaskbarStatus(){docky::taskbar::Status next;const bool read=docky::t
  const bool changed=live!=tbLive||next.state!=tbStatus.state||next.guardian!=tbStatus.guardian||next.hotkey!=tbStatus.hotkey||next.hotkeyText!=tbStatus.hotkeyText||next.message!=tbStatus.message;
  tbStatus=next;tbLive=live;return changed;}
 bool LoginItemEnabled();
-void Refresh(){const auto r=liquid::settings::Load(settingsPath);docky::ui::SetLanguage(r.value.appearance.language);gameCompatibility=r.value.dock.gameCompatibility;stagePerspective=r.value.dock.stagePerspective;lockIcons=r.value.dock.lockIcons;showNetSpeed=r.value.menuBar.showNetSpeed;showTemperature=r.value.menuBar.showTemperature;lowLatencyGlass=r.value.dock.lowLatencyGlass;menuBarOn=r.value.menuBar.enabled;menuBarThemeGradient=r.value.menuBar.themeGradient;diagnostics=r.value.dock.diagnostics;iconMask=r.value.dock.useMacIconMask;autoHide=r.value.dock.autoHide;hideSnap=r.value.dock.hideSnapLayouts;genie=r.value.dock.genieMinimize;dlCount=r.value.dock.downloadsCount;if(!menuSliderDragging||activeSizeSlider!=8)dockMagnification=r.value.dock.magnification;if(!menuSliderDragging||activeSizeSlider!=kBottomOffsetSlider)dockBottomOffset=r.value.dock.bottomOffsetPercent;dlVertical=r.value.dock.downloadsVertical;dlPreview=r.value.dock.downloadsPreview;launchDesktop=r.value.dock.launchDesktop;loginItem=LoginItemEnabled();density=r.value.launchpad;ccBlur=r.value.controlCenter.backdropBlur;mediaArtworkBackground=r.value.controlCenter.mediaArtworkBackground;musicWallpaper=r.value.controlCenter.musicWallpaper;wallpaperAvoidBars=r.value.controlCenter.wallpaperAvoidBars;wallpaperLyrics=r.value.controlCenter.wallpaperLyrics;lyricsFullArtwork=r.value.controlCenter.lyricsFullArtwork;lyricsAutoReturn=r.value.controlCenter.lyricsAutoReturn;animatedArtwork=r.value.controlCenter.animatedArtwork;lyricsDoubleClickSeek=r.value.controlCenter.lyricsDoubleClickSeek;keepArtworkWhenPaused=r.value.controlCenter.keepArtworkWhenPaused;localMusicTags=r.value.controlCenter.localMusicTags;hideIconsWithWidgets=r.value.controlCenter.hideDesktopIconsWithWidgets;lyricsBeat=r.value.controlCenter.lyricsBeat;musicFps=r.value.controlCenter.musicFps;musicResponse=r.value.controlCenter.musicResponse;if(!menuSliderDragging||activeSizeSlider!=9)musicSensitivity=r.value.controlCenter.musicSensitivity;lyricsOffsetMs=r.value.controlCenter.lyricsOffsetMs;shortcutValues[0]=r.value.controlCenter.shortcutLyrics;shortcutValues[1]=r.value.controlCenter.shortcutArtwork;shortcutValues[2]=r.value.controlCenter.shortcutDesktop;shortcutValues[3]=r.value.controlCenter.shortcutNowPlaying;shortcutsLoaded=true;captureNotifications=r.value.menuBar.captureNotifications;hideSystemNotifications=r.value.menuBar.hideSystemNotifications;ncBlur=r.value.menuBar.notificationBlur;ncFade=r.value.menuBar.notificationBlurFade;ncShade=r.value.menuBar.notificationShade;if(!menuSliderDragging){gradientOpacity=r.value.menuBar.gradientOpacity;gradientLength=r.value.menuBar.gradientLength;menuScalePercent=r.value.menuBar.scalePercent;settingsUiPercent=r.value.appearance.settingsScalePercent;applicationsUiPercent=r.value.appearance.applicationsScalePercent;}perf=r.value.performance;docky::vblank::SetCaps(perf.animationFps,perf.captureFps);updatePref=r.value.updates;appearanceMode=r.value.appearance.mode;applicationsSort=r.value.appearance.applicationsSort;launchpadOnly=r.value.appearance.applicationsLaunchpadOnly;taskbarPref=r.value.taskbar;revision=liquid::settings::ReadRevision(settingsPath);}
+void Refresh(){const auto r=liquid::settings::Load(settingsPath);docky::ui::SetLanguage(r.value.appearance.language);gameCompatibility=r.value.dock.gameCompatibility;stagePerspective=r.value.dock.stagePerspective;lockIcons=r.value.dock.lockIcons;showNetSpeed=r.value.menuBar.showNetSpeed;showTemperature=r.value.menuBar.showTemperature;lowLatencyGlass=r.value.dock.lowLatencyGlass;menuBarOn=r.value.menuBar.enabled;menuBarThemeGradient=r.value.menuBar.themeGradient;diagnostics=r.value.dock.diagnostics;iconMask=r.value.dock.useMacIconMask;autoHide=r.value.dock.autoHide;hideSnap=r.value.dock.hideSnapLayouts;genie=r.value.dock.genieMinimize;dlCount=r.value.dock.downloadsCount;if(!menuSliderDragging||activeSizeSlider!=8)dockMagnification=r.value.dock.magnification;if(!menuSliderDragging||activeSizeSlider!=kBottomOffsetSlider)dockBottomOffset=static_cast<int>(std::lround(r.value.dock.bottomOffsetPercent*100));/* hundredths: stepless slider */dlVertical=r.value.dock.downloadsVertical;dlPreview=r.value.dock.downloadsPreview;launchDesktop=r.value.dock.launchDesktop;loginItem=LoginItemEnabled();density=r.value.launchpad;ccBlur=r.value.controlCenter.backdropBlur;mediaArtworkBackground=r.value.controlCenter.mediaArtworkBackground;musicWallpaper=r.value.controlCenter.musicWallpaper;wallpaperAvoidBars=r.value.controlCenter.wallpaperAvoidBars;wallpaperLyrics=r.value.controlCenter.wallpaperLyrics;lyricsFullArtwork=r.value.controlCenter.lyricsFullArtwork;lyricsAutoReturn=r.value.controlCenter.lyricsAutoReturn;animatedArtwork=r.value.controlCenter.animatedArtwork;lyricsDoubleClickSeek=r.value.controlCenter.lyricsDoubleClickSeek;keepArtworkWhenPaused=r.value.controlCenter.keepArtworkWhenPaused;localMusicTags=r.value.controlCenter.localMusicTags;hideIconsWithWidgets=r.value.controlCenter.hideDesktopIconsWithWidgets;lyricsBeat=r.value.controlCenter.lyricsBeat;lyricsClassic=r.value.controlCenter.lyricsClassicBackground;musicFps=r.value.controlCenter.musicFps;musicResponse=r.value.controlCenter.musicResponse;if(!menuSliderDragging||activeSizeSlider!=9)musicSensitivity=r.value.controlCenter.musicSensitivity;if(!menuSliderDragging||activeSizeSlider!=kGlassTintSlider){glassTint=r.value.appearance.glassTint;dock::glassclarity::Seed(glassTint);}lyricsOffsetMs=r.value.controlCenter.lyricsOffsetMs;shortcutValues[0]=r.value.controlCenter.shortcutLyrics;shortcutValues[1]=r.value.controlCenter.shortcutArtwork;shortcutValues[2]=r.value.controlCenter.shortcutDesktop;shortcutValues[3]=r.value.controlCenter.shortcutNowPlaying;shortcutsLoaded=true;captureNotifications=r.value.menuBar.captureNotifications;hideSystemNotifications=r.value.menuBar.hideSystemNotifications;ncBlur=r.value.menuBar.notificationBlur;ncFade=r.value.menuBar.notificationBlurFade;ncShade=r.value.menuBar.notificationShade;if(!menuSliderDragging){gradientOpacity=r.value.menuBar.gradientOpacity;gradientLength=r.value.menuBar.gradientLength;menuScalePercent=r.value.menuBar.scalePercent;settingsUiPercent=r.value.appearance.settingsScalePercent;applicationsUiPercent=r.value.appearance.applicationsScalePercent;}perf=r.value.performance;docky::vblank::SetCaps(perf.animationFps,perf.captureFps);updatePref=r.value.updates;appearanceMode=r.value.appearance.mode;applicationsSort=r.value.appearance.applicationsSort;launchpadOnly=r.value.appearance.applicationsLaunchpadOnly;taskbarPref=r.value.taskbar;revision=liquid::settings::ReadRevision(settingsPath);}
 void OpenWindowsTaskbarSettings(HWND h){
  const auto result=reinterpret_cast<INT_PTR>(ShellExecuteW(h,L"open",L"ms-settings:taskbar",nullptr,nullptr,SW_SHOWNORMAL));
  if(result<=32)MessageBoxW(h,docky::ui::Text(L"Windows Taskbar Settings could not be opened. Open Personalization > Taskbar in Windows Settings."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);
@@ -815,7 +823,7 @@ bool CreateResources(HWND h){
  if(!brush && FAILED(target->CreateSolidColorBrush(C(0xffffff),&brush))){fallbackTarget.Reset();target=nullptr;return false;}return true;
 }
 bool SettingsSwitchValue(int index){switch(index){case kLaunchpadOnlySwitch:return launchpadOnly;case kLockIconsSwitch:return lockIcons;case kNetSpeedSwitch:return showNetSpeed;case kTemperatureSwitch:return showTemperature;case kGpuSwitch:return perf.useDiscreteGpu;case kStagePerspectiveSwitch:return stagePerspective;case 0:return iconMask;case 1:return autoHide;case 2:return diagnostics;
- case 3:return taskbarPref.hideOnStartup;case 4:return taskbarPref.freeWorkArea;case 5:return taskbarPref.hotkeyEnabled&&taskbarPref.hotkeyKey!=0;case 8:return hideSnap;case 9:return density.hideLabels;case 10:return genie;case 11:return dlVertical;case 12:return dlPreview;case 13:return density.showWindows;case 14:return updatePref.autoCheck;case 15:return updatePref.autoInstall;case 16:return launchDesktop;case 17:return loginItem;case 18:return gameCompatibility;case 26:return lowLatencyGlass;case 20:return menuBarOn;case 46:return menuBarThemeGradient;case 24:return captureNotifications;case 25:return hideSystemNotifications;case 19:return mediaArtworkBackground;case 28:return musicWallpaper;case 29:return wallpaperAvoidBars;case 31:return wallpaperLyrics;case 32:return lyricsFullArtwork;case 33:return lyricsAutoReturn;case 38:return lyricsBeat;case 44:return animatedArtwork;case 45:return lyricsDoubleClickSeek;case 50:return keepArtworkWhenPaused;case 51:return localMusicTags;case 52:return hideIconsWithWidgets;default:return false;}}
+ case 3:return taskbarPref.hideOnStartup;case 4:return taskbarPref.freeWorkArea;case 5:return taskbarPref.hotkeyEnabled&&taskbarPref.hotkeyKey!=0;case 8:return hideSnap;case 9:return density.hideLabels;case 10:return genie;case 11:return dlVertical;case 12:return dlPreview;case 13:return density.showWindows;case 14:return updatePref.autoCheck;case 15:return updatePref.autoInstall;case 16:return launchDesktop;case 17:return loginItem;case 18:return gameCompatibility;case 26:return lowLatencyGlass;case 20:return menuBarOn;case 46:return menuBarThemeGradient;case 24:return captureNotifications;case 25:return hideSystemNotifications;case 19:return mediaArtworkBackground;case 28:return musicWallpaper;case 29:return wallpaperAvoidBars;case 31:return wallpaperLyrics;case 32:return lyricsFullArtwork;case 33:return lyricsAutoReturn;case 38:return lyricsBeat;case kClassicLyricsSwitch:return lyricsClassic;case 44:return animatedArtwork;case 45:return lyricsDoubleClickSeek;case 50:return keepArtworkWhenPaused;case 51:return localMusicTags;case 52:return hideIconsWithWidgets;default:return false;}}
 // General page: "Start DockOver Desktop with DockOver" (index 16), in its own card below the frame-rate card.
 float DesktopLaunchCardTop(){return CurrentForm(16).top;}
 D2D1_RECT_F DesktopLaunchSwitch(float){return CurrentForm(16).control;}
@@ -867,7 +875,7 @@ int SettingsSwitchAt(HWND h,float x,float y){
  const float left=ContentLeftForWidth(rc.right/scale),right=ContentRightForWidth(rc.right/scale,left);
  if(selected==2){const auto form=MeasureDock(left,right);for(int i=0;i<std::ssize(dockRows);++i){if(i==kDownloadsRow)continue;auto r=form.rows[i].control;r.left-=8;r.right+=8;r.top-=8;r.bottom+=8;if(Contains(r,x,y))return dockRows[i].id;}}
  if(selected==1){auto r=FormFor(kLaunchpadOnlySwitch,left,right).control;r.left-=8;r.right+=8;r.top-=8;r.bottom+=8;if(Contains(r,x,y))return kLaunchpadOnlySwitch;}
- if(selected==5||selected==10){for(int id:{19,44,28,29,31,50,51,32,33,45,38,52}){if((id==19)!=(selected==5))continue;auto r=FormFor(id,left,right).control;r.left-=8;r.right+=8;r.top-=8;r.bottom+=8;if(Contains(r,x,y))return id;}}
+ if(selected==5||selected==10){for(int id:{19,44,28,29,31,50,51,32,33,45,38,kClassicLyricsSwitch,52}){if((id==19)!=(selected==5))continue;auto r=FormFor(id,left,right).control;r.left-=8;r.right+=8;r.top-=8;r.bottom+=8;if(Contains(r,x,y))return id;}}
  if(selected==3){for(int id:{46,18,20,kNetSpeedSwitch,kTemperatureSwitch,24,25}){auto r=FormFor(id,left,right).control;r.left-=8;r.right+=8;r.top-=8;r.bottom+=8;if(Contains(r,x,y))return id;}}
  if(selected==0){const auto r=DesktopLaunchSwitch(right);if(x>=r.left-8&&x<r.right+8&&y>=r.top-8&&y<r.bottom+8)return 16;
   const auto g=LoginItemSwitch(right);if(x>=g.left-8&&x<g.right+8&&y>=g.top-8&&y<g.bottom+8)return 17;
@@ -929,17 +937,19 @@ SizeSliderSpec SizeSpec(int index){switch(index){
                  :SizeSliderSpec{40,300,top,L"Gradient length",L"Set where the gradient ends. 100% is the bottom of the menu bar; higher values continue the fade below it."};}
 case 9:{const auto [left,right]=CurrentContentEdges();
  return {0,100,FormFor(53,left,right).bottom+12,L"Detection sensitivity",L"Higher values pick up softer rhythmic hits. Lower values filter out more weak hits."};}
-case kBottomOffsetSlider:return {0,25,kDockOffsetTop,L"Dock bottom offset",L"Distance from the screen edge as a percentage of the screen height. 0% places the Dock flush with the bottom."};
+case kBottomOffsetSlider:return {0,2500,kDockOffsetTop,L"Dock bottom offset",L"Distance from the screen edge as a percentage of the screen height. 0% places the Dock flush with the bottom."};
 case 8:return {0,150,liquid::design::settings::CardTop,L"Magnification",L"How much Dock icons grow under the pointer. 0% turns magnification off."};
-case 3:return {0,100,NcSliderTop(3),L"Notification Center blur",kNcBlurDetail};case 4:return {40,400,NcSliderTop(4),L"Blur fade width",kNcFadeDetail,L""};case 5:return {0,100,NcSliderTop(5),L"Background shade",kNcShadeDetail};case 1:return {75,125,242,L"Settings interface size",L"Scale the whole Settings window. Applies when you release the slider."};case 2:return {60,120,400,L"Applications window size",L"Scale the window opened with the Windows key."};default:return {80,160,80,L"Menu bar size",L"Scale text, icons and the height of the top menu bar."};}}
-int& SizeValue(int index){return index==kBottomOffsetSlider?dockBottomOffset:index==9?musicSensitivity:index==8?dockMagnification:index==1?settingsUiPercent:index==2?applicationsUiPercent:index==3?ncBlur:index==4?ncFade:index==5?ncShade:index==6?gradientOpacity:index==7?gradientLength:menuScalePercent;}
+case 3:return {0,100,NcSliderTop(3),L"Notification Center blur",kNcBlurDetail};case 4:return {40,400,NcSliderTop(4),L"Blur fade width",kNcFadeDetail,L""};case 5:return {0,100,NcSliderTop(5),L"Background shade",kNcShadeDetail};case kGlassTintSlider:return {0,100,kGlassCardTop,L"Liquid Glass",L"Set how clear or tinted the Liquid Glass of the Dock, menu bar, Control Center, widgets and Settings looks. Changes show while you drag."};case 1:return {75,125,242+kAppearanceShift,L"Settings interface size",L"Scale the whole Settings window. Applies when you release the slider."};case 2:return {60,120,400+kAppearanceShift,L"Applications window size",L"Scale the window opened with the Windows key."};default:return {80,160,80,L"Menu bar size",L"Scale text, icons and the height of the top menu bar."};}}
+int& SizeValue(int index){return index==kGlassTintSlider?glassTint:index==kBottomOffsetSlider?dockBottomOffset:index==9?musicSensitivity:index==8?dockMagnification:index==1?settingsUiPercent:index==2?applicationsUiPercent:index==3?ncBlur:index==4?ncFade:index==5?ncShade:index==6?gradientOpacity:index==7?gradientLength:menuScalePercent;}
 // Appearance > Applications window size: "Reset Size" returns the Win-key window to its default size (it saves the size
 // the user dragged to in applications-window.json next to the shared settings; the window notices the file is gone).
 std::wstring ApplicationsWindowSizePath(){const auto slash=settingsPath.find_last_of(L"\\/");return (slash==std::wstring::npos?std::wstring():settingsPath.substr(0,slash+1))+L"applications-window.json";}
 bool ApplicationsWindowResized(){return GetFileAttributesW(ApplicationsWindowSizePath().c_str())!=INVALID_FILE_ATTRIBUTES;}
 D2D1_RECT_F ApplicationsResetButton(float right);
+D2D1_RECT_F GlassTrack(float left,float right);
 D2D1_RECT_F SizeSliderTrack(int index,float left,float right){const auto spec=SizeSpec(index);
  if(index==0)return D2D1::RectF(right-175,spec.top+32,right-72,spec.top+38);
+ if(index==kGlassTintSlider)return GlassTrack(left,right);  // inside the capsule, between the clear and tinted icons
  return D2D1::RectF(left+36,spec.top+93,right-36,spec.top+99);}
 void ResizeSettingsUi(HWND h){
  const float next=GetDpiForWindow(h)/96.f*settingsUiPercent/100.f;if(std::fabs(next-scale)<.001f)return;
@@ -949,6 +959,10 @@ void ResizeSettingsUi(HWND h){
  if(fallbackTarget)fallbackTarget->SetDpi(96*scale,96*scale);InvalidateRect(h,nullptr,FALSE);
 }
 void PreviewMenuScale(){
+ if(activeSizeSlider==kBottomOffsetSlider){  // the Dock follows the drag at once (saved on release)
+  if(settingsPath==liquid::settings::DefaultPath())if(HWND dock=FindWindowW(L"LiquidDockV01",nullptr))PostMessageW(dock,liquid::settings::kDockOffsetPreviewMsg,static_cast<WPARAM>(dockBottomOffset),0);
+  return;}
+ if(activeSizeSlider==kGlassTintSlider){dock::glassclarity::Publish(glassTint);return;}  // every glass surface follows the drag
  if(activeSizeSlider!=0||settingsPath!=liquid::settings::DefaultPath())return;
  if(HWND bar=FindWindowW(L"LiquidDesktopMenuBarV01",nullptr))PostMessageW(bar,WM_APP+91,menuScalePercent,0);
 }
@@ -958,9 +972,10 @@ void UpdateMenuSlider(HWND h,float x){const auto [left,right]=CurrentContentEdge
 }
 void SaveMenuScale(HWND h){
  const int index=activeSizeSlider;
- const auto saved=index==0?liquid::settings::WriteMenuBarScale(settingsPath,menuScalePercent)
+ const auto saved=index==kGlassTintSlider?liquid::settings::WriteGlassTint(settingsPath,glassTint)
+  :index==0?liquid::settings::WriteMenuBarScale(settingsPath,menuScalePercent)
   :index==9?liquid::settings::WriteControlCenterInt(settingsPath,"musicSensitivity",musicSensitivity)
-  :index==kBottomOffsetSlider?liquid::settings::WriteDockInt(settingsPath,"bottomOffsetPercent",dockBottomOffset)
+  :index==kBottomOffsetSlider?liquid::settings::WriteDockOffset(settingsPath,dockBottomOffset/100.f)
   :index==8?liquid::settings::WriteDockInt(settingsPath,"magnification",dockMagnification)
   :index>=3?liquid::settings::WriteMenuBarInt(settingsPath,index==3?"notificationBlur":index==4?"notificationBlurFade":index==5?"notificationShade":index==6?"gradientOpacity":"gradientLength",SizeValue(index))
   :liquid::settings::WriteUiScale(settingsPath,index==1?"settingsScalePercent":"applicationsScalePercent",SizeValue(index));
@@ -968,12 +983,17 @@ void SaveMenuScale(HWND h){
  if(saved!=liquid::settings::SaveStatus::Saved)MessageBoxW(h,docky::ui::Text(L"Could not save settings. Your previous setting was preserved."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);
  InvalidateRect(h,nullptr,FALSE);
 }
+// The text of a slider value. The Dock bottom offset is stored in hundredths of a percent (stepless).
+std::wstring SliderValueText(int index,int value){
+ if(index==kBottomOffsetSlider){wchar_t t[24];if(value%100==0)swprintf_s(t,L"%d%%",value/100);else swprintf_s(t,L"%.2f%%",value/100.0);return t;}
+ return std::to_wstring(value)+SizeSpec(index).unit;
+}
 D2D1_RECT_F ApplicationsResetButton(float right){const float top=SizeSpec(2).top;return D2D1::RectF(right-224,top+12,right-100,top+40);}
 void DrawSizeSlider(HWND h,int index,float left,float right,const liquid::design::Palette& colors){
  const auto spec=SizeSpec(index);const float top=spec.top;
  Round(D2D1::RectF(left,top,right,top+(index==0?MenuSizeRowHeight:146.f)),SettingsCardRadius,colors.surface);
  Text(spec.title,normal.Get(),D2D1::RectF(left+16,top+14,right-100,top+39),colors.primary);
- Text((std::to_wstring(SizeValue(index))+spec.unit).c_str(),trailingSmall.Get(),D2D1::RectF(right-64,top+(index==0?21:14),right-16,top+(index==0?50:39)),colors.secondary);
+ Text(SliderValueText(index,SizeValue(index)).c_str(),trailingSmall.Get(),D2D1::RectF(right-64,top+(index==0?21:14),right-16,top+(index==0?50:39)),colors.secondary);
  Text(spec.detail,fontSmall.Get(),D2D1::RectF(left+16,top+(index==0?36:45),right-(index==0?202:16),top+(index==0?71:83)),colors.secondary);
  const auto track=SizeSliderTrack(index,left,right);const auto now=docky::vblank::AnimationMillis();
  const float press=ReducedMotion()?0.f:(visualSwitch==kSliderPress+index?PressAmount(now):0.f);
@@ -984,28 +1004,227 @@ void DrawSizeSlider(HWND h,int index,float left,float right,const liquid::design
  const auto knob=shape.thumb;
  const bool focused=keyboardFocusVisible&&GetFocus()==h&&(index==kBottomOffsetSlider?dockKeyboardRow==-1:index==8?dockKeyboardRow==-2:index==9?selected==10:index==0?menuKeyboardControl==0:appearanceKeyboard==index+2);
  if(focused){brush->SetColor(C(colors.focused));const float r=(knob.bottom-knob.top)*.5f+3;target->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(knob.left-3,knob.top-3,knob.right+3,knob.bottom+3),r,r),brush.Get(),2);}
- if(index!=0){Text((std::to_wstring(spec.lo)+spec.unit).c_str(),fontSmall.Get(),D2D1::RectF(left+16,top+118,left+90,top+138),colors.secondary);
- Text((std::to_wstring(spec.hi)+spec.unit).c_str(),trailingSmall.Get(),D2D1::RectF(right-90,top+114,right-16,top+138),colors.secondary);}
+ if(index!=0){Text(SliderValueText(index,spec.lo).c_str(),fontSmall.Get(),D2D1::RectF(left+16,top+118,left+90,top+138),colors.secondary);
+ Text(SliderValueText(index,spec.hi).c_str(),trailingSmall.Get(),D2D1::RectF(right-90,top+114,right-16,top+138),colors.secondary);}
  if(press<=.001f||!gpu)return;
  dock::LocalGlassOverlay overlay;overlay.cacheKey=3+index;overlay.active=true;overlay.plate=D2D1::RectF(knob.left,knob.top+bodyShift,knob.right,knob.bottom+bodyShift);overlay.sampleBounds=D2D1::RectF(track.left,track.top+bodyShift,track.right,track.bottom+bodyShift);
  overlay.params=dock::ControlLensGlass(knob.bottom-knob.top);overlay.params.dark=liquid::theme::IsDark(appearanceMode,systemDark);overlay.controlScale=1;overlay.pointerX=switchPointerX*scale;overlay.pointerY=switchPointerY*scale;
  const auto plate=overlay.plate;auto pill=[plate](ID2D1DeviceContext* dc,float alpha){if(alpha<=.001f)return;ComPtr<ID2D1SolidColorBrush>b;const float r=(plate.bottom-plate.top)*.5f;if(SUCCEEDED(dc->CreateSolidColorBrush(C(0xFFFFFF,alpha),&b)))dc->FillRoundedRectangle(D2D1::RoundedRect(plate,r,r),b.Get());};
  overlay.after=[pill,press](ID2D1DeviceContext* dc){pill(dc,1-press);};overlay.fallback=[pill](ID2D1DeviceContext* dc){pill(dc,1);};drawingChromeGlass->push_back(std::move(overlay));
 }
+// Appearance > Liquid Glass: one global setting for every glass surface, laid out like the Liquid Glass setting of
+// Apple's Settings: a centred title, a photo with glass controls on it (a round menu button and a search field), and
+// one slider in a capsule with a clear icon on the left, a tinted icon on the right and three notches. The glass in the
+// preview is DockOver's own glass, so it changes exactly as the Dock and menu bar do while the slider is dragged
+// (glass_clarity.h); releasing saves appearance.glassTint. Clicking the photo shows the next one.
+// The photos are wallpapers that come with Windows 11, read from %WINDIR% at run time (never shipped with DockOver);
+// on other systems the user's wallpaper, then a drawn stand-in, takes their place.
+// topLuma (optional): mean brightness 0..1 of the top third, where the preview's glass controls sit.
+ComPtr<ID2D1Bitmap> DecodePreviewBitmap(const wchar_t* path){
+ ComPtr<ID2D1Bitmap> out;
+ ComPtr<IWICImagingFactory> f;ComPtr<IWICBitmapDecoder> decoder;ComPtr<IWICBitmapFrameDecode> frame;ComPtr<IWICBitmapScaler> scaler;ComPtr<IWICFormatConverter> conv;
+ HRESULT hr=CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&f));
+ if(SUCCEEDED(hr))hr=f->CreateDecoderFromFilename(path,nullptr,GENERIC_READ,WICDecodeMetadataCacheOnLoad,&decoder);
+ if(SUCCEEDED(hr))hr=decoder->GetFrame(0,&frame);
+ UINT w=0,ht=0;if(SUCCEEDED(hr))hr=frame->GetSize(&w,&ht);
+ if(SUCCEEDED(hr)&&(w==0||ht==0))hr=E_FAIL;
+ // A preview-sized copy: a 4K picture decoded at full size would hold ~33 MB for a strip of the Settings window.
+ const float k=w>0?std::min(1.f,1600.f/w):1.f;
+ if(SUCCEEDED(hr))hr=f->CreateBitmapScaler(&scaler);
+ if(SUCCEEDED(hr))hr=scaler->Initialize(frame.Get(),std::max(1u,static_cast<UINT>(w*k)),std::max(1u,static_cast<UINT>(ht*k)),WICBitmapInterpolationModeFant);
+ if(SUCCEEDED(hr))hr=f->CreateFormatConverter(&conv);
+ if(SUCCEEDED(hr))hr=conv->Initialize(scaler.Get(),GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom);
+ if(SUCCEEDED(hr))target->CreateBitmapFromWicBitmap(conv.Get(),nullptr,&out);
+ return out;
+}
+ComPtr<ID2D1Bitmap> wallpaperPreview;std::wstring wallpaperPreviewPath;ID2D1RenderTarget* wallpaperPreviewTarget=nullptr;
+ID2D1Bitmap* WallpaperPreview(){
+ wchar_t path[MAX_PATH]{};
+ if(!target||!SystemParametersInfoW(SPI_GETDESKWALLPAPER,MAX_PATH,path,0)||!path[0])return nullptr;
+ if(target!=wallpaperPreviewTarget||wallpaperPreviewPath!=path){  // a failed decode is not retried every frame
+  wallpaperPreviewTarget=target;wallpaperPreviewPath=path;wallpaperPreview=DecodePreviewBitmap(path);}
+ return wallpaperPreview.Get();
+}
+struct GlassPicture{const wchar_t* file;const wchar_t* name;};
+constexpr GlassPicture kGlassPictures[]={{L"\\Web\\Wallpaper\\Windows\\img0.jpg",L"Bloom"},{L"\\Web\\Wallpaper\\ThemeC\\img29.jpg",L"Sunrise"},
+ {L"\\Web\\Wallpaper\\ThemeB\\img24.jpg",L"Captured Motion"},{L"\\Web\\Wallpaper\\ThemeD\\img32.jpg",L"Flow"}};
+constexpr int kGlassPictureCount=static_cast<int>(sizeof(kGlassPictures)/sizeof(kGlassPictures[0]));
+int glassPicture=0;
+ComPtr<ID2D1Bitmap> glassPictureBitmap;int glassPictureLoaded=-1;ID2D1RenderTarget* glassPictureTarget=nullptr;
+// The current Windows picture, or nullptr when this Windows does not have it.
+ID2D1Bitmap* GlassPicture(){
+ if(!target)return nullptr;
+ if(target!=glassPictureTarget||glassPictureLoaded!=glassPicture){
+  glassPictureTarget=target;glassPictureLoaded=glassPicture;glassPictureBitmap.Reset();
+  wchar_t windows[MAX_PATH]{};const UINT n=GetWindowsDirectoryW(windows,MAX_PATH);
+  if(n&&n<MAX_PATH){const std::wstring path=std::wstring(windows)+kGlassPictures[glassPicture].file;
+   if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)glassPictureBitmap=DecodePreviewBitmap(path.c_str());}
+ }
+ return glassPictureBitmap.Get();
+}
+// The preview's stand-in when there is no readable picture: a colourful field with bright shapes, so blur and veil show.
+void GlassPreviewStandIn(D2D1_RECT_F box){
+ const D2D1_GRADIENT_STOP stops[3]={{0.f,C(0x2F6BE0)},{.55f,C(0xC2459B)},{1.f,C(0xF39C3D)}};
+ ComPtr<ID2D1GradientStopCollection> collection;ComPtr<ID2D1LinearGradientBrush> fill;
+ if(SUCCEEDED(target->CreateGradientStopCollection(stops,3,&collection))&&
+    SUCCEEDED(target->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(box.left,box.top),D2D1::Point2F(box.right,box.bottom)),collection.Get(),&fill)))
+  target->FillRectangle(box,fill.Get());
+ const float w=box.right-box.left,h=box.bottom-box.top;
+ const struct {float x,y,r;unsigned color;float a;} dots[]={{.12f,.35f,.28f,0xFFFFFF,.85f},{.33f,.78f,.22f,0x101820,.55f},{.52f,.30f,.18f,0xFFE066,.9f},{.71f,.72f,.30f,0xFFFFFF,.7f},{.9f,.28f,.2f,0x1D2A4A,.6f}};
+ for(const auto& d:dots){brush->SetColor(C(d.color,d.a));target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(box.left+w*d.x,box.top+h*d.y),h*d.r,h*d.r),brush.Get());}
+}
+// Geometry of the Liquid Glass section (content coordinates, before scrolling). kGlassCardHeight covers all of it.
+constexpr float kGlassPreviewHeight=208.f,kGlassCapsuleHeight=58.f;
+struct GlassCardLayout{D2D1_RECT_F title,preview,capsule,track,caption;};
+GlassCardLayout GlassLayout(float left,float right){
+ GlassCardLayout g;const float top=kGlassCardTop,cx=(left+right)*.5f,w=std::min(right-left-40.f,520.f);
+ g.title=D2D1::RectF(left,top,right,top+34);
+ g.preview=D2D1::RectF(cx-w*.5f,top+44,cx+w*.5f,top+44+kGlassPreviewHeight);
+ g.capsule=D2D1::RectF(left,g.preview.bottom+22,right,g.preview.bottom+22+kGlassCapsuleHeight);
+ const float cy=(g.capsule.top+g.capsule.bottom)*.5f-2;
+ g.track=D2D1::RectF(g.capsule.left+76,cy-3,g.capsule.right-76,cy+3);  // the thumb clears the end icons at 0 and 100 %
+ g.caption=D2D1::RectF(left+18,g.capsule.bottom+10,right-18,g.capsule.bottom+48);
+ return g;
+}
+D2D1_RECT_F GlassTrack(float left,float right){return GlassLayout(left,right).track;}
+ComPtr<IDWriteTextFormat> glassTitleFormat,glassSearchFormat,glassNameFormat;
+void EnsureGlassFormats(){
+ auto make=[](float size,DWRITE_FONT_WEIGHT weight,bool centred,ComPtr<IDWriteTextFormat>& out){
+  if(out||!writeFactory)return;
+  if(FAILED(writeFactory->CreateTextFormat(liquid::design::type::Family,nullptr,weight,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,L"en-us",&out)))return;
+  out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  if(centred)out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);};
+ make(20.f,DWRITE_FONT_WEIGHT_SEMI_BOLD,true,glassTitleFormat);
+ make(14.f,DWRITE_FONT_WEIGHT_NORMAL,false,glassSearchFormat);
+ make(15.f,DWRITE_FONT_WEIGHT_SEMI_BOLD,false,glassNameFormat);
+}
+void DrawGlassTintCard(HWND h,float left,float right,const liquid::design::Palette& colors){
+ EnsureGlassFormats();
+ const auto spec=SizeSpec(kGlassTintSlider);const auto g=GlassLayout(left,right);
+ const bool dark=liquid::theme::IsDark(appearanceMode,systemDark);
+ if(glassTitleFormat){const wchar_t* title=docky::ui::Text(spec.title);brush->SetColor(C(colors.primary));
+  target->DrawTextW(title,static_cast<UINT32>(wcslen(title)),glassTitleFormat.Get(),g.title,brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
+
+ // The photo, cropped to fill the rounded preview, with a dark band at the bottom under its name.
+ const auto box=g.preview;const float boxR=22.f;
+ ComPtr<ID2D1Factory> factory;target->GetFactory(&factory);
+ ComPtr<ID2D1RoundedRectangleGeometry> clip;ComPtr<ID2D1Layer> layer;
+ const bool clipped=factory&&SUCCEEDED(factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(box,boxR,boxR),&clip))&&SUCCEEDED(target->CreateLayer(&layer));
+ if(clipped)target->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),clip.Get()),layer.Get());
+ ID2D1Bitmap* picture=GlassPicture();const bool windowsPicture=picture!=nullptr;
+ if(!picture)picture=WallpaperPreview();
+ if(picture){
+  const auto size=picture->GetSize();const float bw=box.right-box.left,bh=box.bottom-box.top;
+  float sw=size.width,sh=sw*bh/bw;if(sh>size.height){sh=size.height;sw=sh*bw/bh;}
+  const float sx=(size.width-sw)*.5f,sy=(size.height-sh)*.5f;
+  const auto source=D2D1::RectF(sx,sy,sx+sw,sy+sh);
+  target->DrawBitmap(picture,box,1.f,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,&source);
+ }else GlassPreviewStandIn(box);
+ if(windowsPicture){
+  const D2D1_GRADIENT_STOP stops[2]={{0.f,C(0x000000,0.f)},{1.f,C(0x000000,.78f)}};
+  ComPtr<ID2D1GradientStopCollection> collection;ComPtr<ID2D1LinearGradientBrush> band;
+  if(SUCCEEDED(target->CreateGradientStopCollection(stops,2,&collection))&&SUCCEEDED(target->CreateLinearGradientBrush(
+     D2D1::LinearGradientBrushProperties(D2D1::Point2F(0,box.bottom-72),D2D1::Point2F(0,box.bottom)),collection.Get(),&band)))
+   target->FillRectangle(D2D1::RectF(box.left,box.bottom-72,box.right,box.bottom),band.Get());
+  if(glassNameFormat){const wchar_t* name=docky::ui::Text(kGlassPictures[glassPicture].name);brush->SetColor(C(0xFFFFFF));
+   target->DrawTextW(name,static_cast<UINT32>(wcslen(name)),glassNameFormat.Get(),D2D1::RectF(box.left+14,box.bottom-36,box.right-14,box.bottom-6),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
+ }
+ if(clipped)target->PopLayer();
+
+ // Glass controls on the photo: a round menu button and a search field beside it.
+ const float control=34.f,controlTop=box.top+12,cx=(box.left+box.right)*.5f;
+ const auto button=D2D1::RectF(cx-70,controlTop,cx-70+control,controlTop+control);
+ const auto search=D2D1::RectF(button.right+8,controlTop,box.right-14,controlTop+control);
+ const float shift=bodyShift;
+ const auto shifted=[shift](D2D1_RECT_F r){r.top+=shift;r.bottom+=shift;return r;};
+ // The glass shades the photo before the labels are drawn, so use the material's appearance for the ink.
+ const unsigned ink=dark?0xFFFFFF:0x1C1C1E;
+ IDWriteTextFormat* searchFormat=glassSearchFormat.Get();const wchar_t* searchText=docky::ui::Text(L"Search");
+ // Glyphs on the glass, drawn after it on the window's device context (dy: the scroll offset).
+ const auto glyphs=[button,search,ink,searchFormat,searchText](ID2D1DeviceContext* dc,float dy){
+  ComPtr<ID2D1SolidColorBrush> b;if(FAILED(dc->CreateSolidColorBrush(C(ink,.92f),&b)))return;
+  const float bx=(button.left+button.right)*.5f,by=(button.top+button.bottom)*.5f+dy;
+  for(int i=-1;i<=1;++i)dc->DrawLine(D2D1::Point2F(bx-7,by+i*5.f),D2D1::Point2F(bx+7,by+i*5.f),b.Get(),1.8f);
+  const float sx=search.left+17,sy=(search.top+search.bottom)*.5f+dy;
+  dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(sx-1,sy-1),5.2f,5.2f),b.Get(),1.7f);
+  dc->DrawLine(D2D1::Point2F(sx+2.8f,sy+2.8f),D2D1::Point2F(sx+6.5f,sy+6.5f),b.Get(),1.9f);
+  if(searchFormat){b->SetColor(C(ink,.92f));
+   dc->DrawTextW(searchText,static_cast<UINT32>(wcslen(searchText)),searchFormat,D2D1::RectF(search.left+30,search.top+dy,search.right-12,search.bottom+dy),b.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
+ };
+ const bool gpu=allowTransparency&&drawingChromeGlass;
+ if(gpu){
+  for(const auto& plate:{button,search}){
+   dock::LocalGlassOverlay overlay;overlay.cacheKey=3;overlay.active=true;overlay.press=0;
+   overlay.plate=shifted(plate);overlay.sampleBounds=shifted(box);
+   overlay.params=dock::GlassSettingsStore::Get().Surface(dock::GlassSurface::Dock);  // the Dock's own glass; the tint is applied by the renderer
+   overlay.params.settingsShape=dock::SettingsGlassShape::Standard;overlay.params.dark=dark;overlay.params.radius=control*.5f;overlay.params.interactionStrength=0;
+   const float t=glassTint/100.f;const bool last=plate.left==search.left;
+   if(dark){const float reflection=1.f-t*t;overlay.params.glare*=reflection;overlay.params.edgeAmount*=reflection;}
+   overlay.after=[glyphs,shift,last](ID2D1DeviceContext* dc){if(last)glyphs(dc,shift);};
+   overlay.fallback=[plate,shift,dark,t,glyphs,last](ID2D1DeviceContext* dc){
+    ComPtr<ID2D1SolidColorBrush> b;const float r=(plate.bottom-plate.top)*.5f;
+    if(SUCCEEDED(dc->CreateSolidColorBrush(C(dark?0x2A2B30:0xF4F4F6,.30f+.55f*t),&b)))
+     dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(plate.left,plate.top+shift,plate.right,plate.bottom+shift),r,r),b.Get());
+    if(last)glyphs(dc,shift);};
+   drawingChromeGlass->push_back(std::move(overlay));
+  }
+ }else{
+  // No GPU glass here: translucent plates stand in.
+  const float t=glassTint/100.f;
+  for(const auto& plate:{button,search}){brush->SetColor(C(dark?0x2A2B30:0xF4F4F6,.30f+.55f*t));const float r=(plate.bottom-plate.top)*.5f;
+   target->FillRoundedRectangle(D2D1::RoundedRect(plate,r,r),brush.Get());}
+  {
+   brush->SetColor(C(ink,.92f));const float bx=(button.left+button.right)*.5f,by=(button.top+button.bottom)*.5f;
+   for(int i=-1;i<=1;++i)target->DrawLine(D2D1::Point2F(bx-7,by+i*5.f),D2D1::Point2F(bx+7,by+i*5.f),brush.Get(),1.8f);
+   const float sx=search.left+17,sy=(search.top+search.bottom)*.5f;
+   target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(sx-1,sy-1),5.2f,5.2f),brush.Get(),1.7f);
+   target->DrawLine(D2D1::Point2F(sx+2.8f,sy+2.8f),D2D1::Point2F(sx+6.5f,sy+6.5f),brush.Get(),1.9f);
+   if(searchFormat){target->DrawTextW(searchText,static_cast<UINT32>(wcslen(searchText)),searchFormat,D2D1::RectF(search.left+30,search.top,search.right-12,search.bottom),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
+  }
+ }
+
+ // The slider in its capsule, between a clear icon (outlined panes) and a tinted one (filled panes).
+ Round(g.capsule,kGlassCapsuleHeight*.5f,colors.surface);
+ const auto track=g.track;const float midY=(track.top+track.bottom)*.5f;
+ const auto panes=[&](float x,bool filled){
+  brush->SetColor(C(colors.secondary,filled?.85f:1.f));
+  const auto back=D2D1::RoundedRect(D2D1::RectF(x-11,midY-9,x+5,midY+4),3.5f,3.5f),front=D2D1::RoundedRect(D2D1::RectF(x-5,midY-4,x+11,midY+9),3.5f,3.5f);
+  if(filled){target->FillRoundedRectangle(back,brush.Get());brush->SetColor(C(colors.surface));target->FillRoundedRectangle(front,brush.Get());brush->SetColor(C(colors.secondary,.85f));target->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x-3.5f,midY-2.5f,x+9.5f,midY+7.5f),2.5f,2.5f),brush.Get());}
+  else{target->DrawRoundedRectangle(back,brush.Get(),1.3f);brush->SetColor(C(colors.surface));target->FillRoundedRectangle(front,brush.Get());brush->SetColor(C(colors.secondary));target->DrawRoundedRectangle(front,brush.Get(),1.3f);}
+ };
+ panes(g.capsule.left+30,false);panes(g.capsule.right-30,true);
+ // Three reference notches under the track: clearest, middle, most opaque.
+ for(int i=0;i<3;++i){const float x=track.left+(track.right-track.left)*i*.5f;
+  brush->SetColor(C(colors.secondary,.7f));target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x,track.bottom+9),1.8f,1.8f),brush.Get());}
+ Text(L"“Clear” is more transparent. “Tinted” is more opaque, so content and controls stand out more.",fontSmall.Get(),g.caption,colors.secondary);
+
+ const auto now=docky::vblank::AnimationMillis();const int pressId=kSliderPress+kGlassTintSlider;
+ const float press=ReducedMotion()?0.f:(visualSwitch==pressId?PressAmount(now):0.f);
+ if(visualSwitch==pressId&&now-pressStart<150&&!ReducedMotion())switchTicker.Start(h,docky::vblank::kMsgVBlank);
+ const auto shape=dock::LabSlider(track.left,track.right,midY,glassTint/100.f,.8f,press);
+ dock::DrawLabSlider(target,brush.Get(),shape,dark,gpu);
+ const auto knob=shape.thumb;
+ if(keyboardFocusVisible&&GetFocus()==h&&appearanceKeyboard==kGlassTintSlider){brush->SetColor(C(colors.focused));const float r=(knob.bottom-knob.top)*.5f+3;target->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(knob.left-3,knob.top-3,knob.right+3,knob.bottom+3),r,r),brush.Get(),2);}
+ if(press<=.001f||!gpu)return;
+ dock::LocalGlassOverlay lens;lens.cacheKey=3+kGlassTintSlider;lens.active=true;lens.plate=shifted(knob);lens.sampleBounds=shifted(track);
+ lens.params=dock::ControlLensGlass(knob.bottom-knob.top);lens.params.dark=dark;lens.controlScale=1;lens.pointerX=switchPointerX*scale;lens.pointerY=switchPointerY*scale;
+ const auto lensPlate=lens.plate;auto pill=[lensPlate](ID2D1DeviceContext* dc,float alpha){if(alpha<=.001f)return;ComPtr<ID2D1SolidColorBrush>b;const float r=(lensPlate.bottom-lensPlate.top)*.5f;if(SUCCEEDED(dc->CreateSolidColorBrush(C(0xFFFFFF,alpha),&b)))dc->FillRoundedRectangle(D2D1::RoundedRect(lensPlate,r,r),b.Get());};
+ lens.after=[pill,press](ID2D1DeviceContext* dc){pill(dc,1-press);};lens.fallback=[pill](ID2D1DeviceContext* dc){pill(dc,1);};drawingChromeGlass->push_back(std::move(lens));
+}
 void SetLanguage(HWND h,int option){if(liquid::settings::WriteLanguage(settingsPath,option==0?"en":"zh-CN")!=liquid::settings::SaveStatus::Saved)MessageBoxW(h,docky::ui::Text(L"Could not save the language preference."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);Refresh();SetWindowTextW(h,docky::ui::Text(musicOnly?L"Music settings":L"DockOver Settings"));
  if(searchBox)SendMessageW(searchBox,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(docky::ui::Text(L"Search Settings")));
  UpdateSearch(h);}
 void DrawLanguageCard(HWND h,float left,float right,const liquid::design::Palette& colors){
- Round(D2D1::RectF(left,558,right,698),SettingsCardRadius,colors.surface);Text(L"Language",normal.Get(),D2D1::RectF(left+16,570,right-16,596),colors.primary);
- const float width=(right-left-44)*.5f;const auto english=D2D1::RectF(left+16,604,left+16+width,636),chinese=D2D1::RectF(left+28+width,604,right-16,636);
+ Round(D2D1::RectF(left,558+kAppearanceShift,right,698+kAppearanceShift),SettingsCardRadius,colors.surface);Text(L"Language",normal.Get(),D2D1::RectF(left+16,570+kAppearanceShift,right-16,596+kAppearanceShift),colors.primary);
+ const float width=(right-left-44)*.5f;const auto english=D2D1::RectF(left+16,604+kAppearanceShift,left+16+width,636+kAppearanceShift),chinese=D2D1::RectF(left+28+width,604+kAppearanceShift,right-16,636+kAppearanceShift);
  Round(english,8,docky::ui::chinese?colors.background:colors.selected);Text(L"English",centerSmall.Get(),english,colors.primary);
  Round(chinese,8,docky::ui::chinese?colors.selected:colors.background);Text(L"简体中文",centerSmall.Get(),chinese,colors.primary);
- if(keyboardFocusVisible&&GetFocus()==h&&(appearanceKeyboard==5||appearanceKeyboard==6)){const auto box=appearanceKeyboard==5?english:chinese;brush->SetColor(C(colors.focused));target->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(box.left-2,602,box.right+2,638),10,10),brush.Get(),2);}
- Text(L"Change the language used in DockOver.",fontSmall.Get(),D2D1::RectF(left+16,650,right-16,686),colors.secondary);
+ if(keyboardFocusVisible&&GetFocus()==h&&(appearanceKeyboard==5||appearanceKeyboard==6)){const auto box=appearanceKeyboard==5?english:chinese;brush->SetColor(C(colors.focused));target->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(box.left-2,602+kAppearanceShift,box.right+2,638+kAppearanceShift),10,10),brush.Get(),2);}
+ Text(L"Change the language used in DockOver.",fontSmall.Get(),D2D1::RectF(left+16,650+kAppearanceShift,right-16,686+kAppearanceShift),colors.secondary);
 }
 D2D1_RECT_F ApplicationsSortOption(float left,float right,int index){
  const float width=(right-left-48)/3.f,x=left+16+index*(width+8);
- return D2D1::RectF(x,752,x+width,786);
+ return D2D1::RectF(x,752+kAppearanceShift,x+width,786+kAppearanceShift);
 }
 void SetApplicationsOrder(HWND h,int index){
  if(liquid::settings::WriteApplicationsSort(settingsPath,index)!=liquid::settings::SaveStatus::Saved)
@@ -1013,8 +1232,8 @@ void SetApplicationsOrder(HWND h,int index){
  Refresh();InvalidateRect(h,nullptr,FALSE);
 }
 void DrawApplicationsOrder(HWND h,float left,float right,const liquid::design::Palette& colors){
- Round(D2D1::RectF(left,710,right,822),SettingsCardRadius,colors.surface);
- Text(L"Windows key app order",normal.Get(),D2D1::RectF(left+16,721,right-16,745),colors.primary);
+ Round(D2D1::RectF(left,710+kAppearanceShift,right,822+kAppearanceShift),SettingsCardRadius,colors.surface);
+ Text(L"Windows key app order",normal.Get(),D2D1::RectF(left+16,721+kAppearanceShift,right-16,745+kAppearanceShift),colors.primary);
  const wchar_t* labels[]={L"Name (A–Z)",L"Most used",L"Recently opened"};
  for(int i=0;i<3;++i){const auto box=ApplicationsSortOption(left,right,i);
   Round(box,8,i==applicationsSort?colors.selected:colors.background);Text(labels[i],centerSmall.Get(),box,colors.primary);
@@ -1189,7 +1408,7 @@ void DrawContent(HWND h){
  }else if(selected==1){
   const float top=lay::CardTop;Round(D2D1::RectF(left,top,right,top+150),SettingsCardRadius,colors.surface);
   Text(L"Appearance",normal.Get(),D2D1::RectF(left+sp::L,top+26,AppearanceOption(left,right,0).left-8,top+63),colors.primary);
-  DrawAppearanceOptions(h,left,right,colors);
+  DrawAppearanceOptions(h,left,right,colors);DrawGlassTintCard(h,left,right,colors);
   DrawSizeSlider(h,1,left,right,colors);DrawSizeSlider(h,2,left,right,colors);
   {const auto b=ApplicationsResetButton(right);const bool on=ApplicationsWindowResized();Round(b,ds::radius::Button,colors.background);
    Text(on?L"Reset Size":L"Default Size",centerSmall.Get(),b,on?colors.primary:colors.secondary);}DrawLanguageCard(h,left,right,colors);DrawApplicationsOrder(h,left,right,colors);DrawSwitchRow(h,kLaunchpadOnlySwitch,left,right,colors);
@@ -1316,12 +1535,12 @@ void DrawContent(HWND h){
    DrawSwitchRow(h,44,left,right,colors,false);DrawSwitchRow(h,28,left,right,colors,false);DrawSwitchRow(h,29,left,right,colors,false);DrawSwitchRow(h,31,left,right,colors,false);DrawSwitchRow(h,50,left,right,colors,false);DrawSwitchRow(h,51,left,right,colors,false);
    brush->SetColor(C(colors.secondary,.14f));for(int id:{50,51}){const float ly=FormFor(id,left,right).top;target->DrawLine(D2D1::Point2F(left+16,ly),D2D1::Point2F(right-16,ly),brush.Get(),1);}
    brush->SetColor(C(colors.secondary,.14f));const float wallTop=FormFor(28,left,right).top;target->DrawLine(D2D1::Point2F(left+16,wallTop),D2D1::Point2F(right-16,wallTop),brush.Get(),1);target->DrawLine(D2D1::Point2F(left+16,b.top),D2D1::Point2F(right-16,b.top),brush.Get(),1);target->DrawLine(D2D1::Point2F(left+16,c.top),D2D1::Point2F(right-16,c.top),brush.Get(),1);}
-  {const auto a=FormFor(32,left,right),ret=FormFor(33,left,right),row=FormFor(30,left,right);Round(D2D1::RectF(left,a.top,right,row.bottom),SettingsCardRadius,colors.surface);DrawSwitchRow(h,32,left,right,colors,false);DrawSwitchRow(h,33,left,right,colors,false);DrawSwitchRow(h,45,left,right,colors,false);DrawSwitchRow(h,38,left,right,colors,false);
+  {const auto a=FormFor(32,left,right),ret=FormFor(33,left,right),row=FormFor(30,left,right);Round(D2D1::RectF(left,a.top,right,row.bottom),SettingsCardRadius,colors.surface);DrawSwitchRow(h,32,left,right,colors,false);DrawSwitchRow(h,33,left,right,colors,false);DrawSwitchRow(h,45,left,right,colors,false);DrawSwitchRow(h,38,left,right,colors,false);DrawSwitchRow(h,kClassicLyricsSwitch,left,right,colors,false);
    {const auto t=FormFor(39,left,right);const auto spec=SpecFor(39);DrawFormText(t,spec.title,spec.detail,colors);const float y=(t.top+t.bottom)*.5f-14;
     const auto minus=D2D1::RectF(right-136,y,right-108,y+28),plus=D2D1::RectF(right-48,y,right-20,y+28);Round(minus,8,colors.background);Round(plus,8,colors.background);
     Text(L"\u2212",centerSmall.Get(),minus,colors.primary);Text(L"+",centerSmall.Get(),plus,colors.primary);
     wchar_t value[24];swprintf_s(value,L"%+.1f s",lyricsOffsetMs/1000.0);Text(value,centerSmall.Get(),D2D1::RectF(right-108,y,right-48,y+28),colors.primary);
-    brush->SetColor(C(colors.secondary,.14f));for(int id:{45,38,39}){const float ly=FormFor(id,left,right).top;target->DrawLine(D2D1::Point2F(left+16,ly),D2D1::Point2F(right-16,ly),brush.Get(),1);}}
+    brush->SetColor(C(colors.secondary,.14f));for(int id:{45,38,kClassicLyricsSwitch,39}){const float ly=FormFor(id,left,right).top;target->DrawLine(D2D1::Point2F(left+16,ly),D2D1::Point2F(right-16,ly),brush.Get(),1);}}
    brush->SetColor(C(colors.secondary,.14f));target->DrawLine(D2D1::Point2F(left+16,ret.top),D2D1::Point2F(right-16,ret.top),brush.Get(),1);
    brush->SetColor(C(colors.secondary,.14f));target->DrawLine(D2D1::Point2F(left+16,row.top),D2D1::Point2F(right-16,row.top),brush.Get(),1);const auto spec=SpecFor(30);DrawFormText(row,spec.title,spec.detail,colors);
    const auto b=LyricsFolderButton(left,right);Round(b,ds::radius::Button,colors.background);Text(L"Open folder...",centerSmall.Get(),b,colors.primary);}
@@ -1357,7 +1576,7 @@ void DrawContent(HWND h){
 }
 void DisableGpu(){
  if(settingsWindowHandle){const auto ex=GetWindowLongPtrW(settingsWindowHandle,GWL_EXSTYLE);SetWindowLongPtrW(settingsWindowHandle,GWL_EXSTYLE,ex&~WS_EX_NOREDIRECTIONBITMAP);SetWindowPos(settingsWindowHandle,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);}
- previewCache.clear();previewCacheTarget=nullptr;
+ previewCache.clear();previewCacheTarget=nullptr;wallpaperPreview.Reset();wallpaperPreviewTarget=nullptr;
  if(renderer){renderer->Shutdown();renderer.reset();}
  gpuReady=false;target=nullptr;brush.Reset();
 }
@@ -1367,8 +1586,9 @@ void EnsureKeyboardControl(HWND h){
  float top=lay::CardTop,bottom=top+60;
  if(selected==2){if(dockKeyboardRow<0){top=SizeSpec(dockKeyboardRow==-2?8:kBottomOffsetSlider).top;bottom=top+146;}
   else{const auto row=CurrentDockForm().rows[dockKeyboardRow];top=row.top;bottom=row.bottom;}}
+ else if(selected==1&&appearanceKeyboard==11){top=kGlassCardTop;bottom=top+kGlassCardHeight;}
  else if(selected==1&&appearanceKeyboard==10){const auto row=CurrentForm(kLaunchpadOnlySwitch);top=row.top;bottom=row.bottom;}
- else if(selected==1&&appearanceKeyboard>=3){top=appearanceKeyboard>=7?710:appearanceKeyboard>=5?558:SizeSpec(appearanceKeyboard-2).top;bottom=top+(appearanceKeyboard>=7?112:146);}
+ else if(selected==1&&appearanceKeyboard>=3){top=appearanceKeyboard>=7?710+kAppearanceShift:appearanceKeyboard>=5?558+kAppearanceShift:SizeSpec(appearanceKeyboard-2).top;bottom=top+(appearanceKeyboard>=7?112:146);}
  else if(selected==3){const int id=menuKeyboardControl==1?46:18;top=menuKeyboardControl==0?80:CurrentForm(id).top;bottom=menuKeyboardControl==0?80+MenuSizeRowHeight:CurrentForm(id).bottom;}
  else if(selected==6){const auto [left,right]=CurrentContentEdges();const auto r=TaskbarControlRect(taskbarKeyboardControl,left,right);top=r.top;bottom=r.bottom;}
  else if(selected==4){top=lay::CardTop+(densityKeyboardControl>=4?60+((densityKeyboardControl-4)/2)*36:16);bottom=top+40;}
@@ -1409,7 +1629,7 @@ void Draw(HWND h){
   DLOG(L"settings: GPU render failed; switching to opaque fallback");DisableGpu();
  }
  if(!CreateResources(h))return;target->BeginDraw();DrawContent(h);DrawWindowOutline(h);
- HRESULT hr=target->EndDraw();if(hr==D2DERR_RECREATE_TARGET){target=nullptr;previewCache.clear();previewCacheTarget=nullptr;fallbackTarget.Reset();brush.Reset();}
+ HRESULT hr=target->EndDraw();if(hr==D2DERR_RECREATE_TARGET){target=nullptr;previewCache.clear();previewCacheTarget=nullptr;wallpaperPreview.Reset();wallpaperPreviewTarget=nullptr;fallbackTarget.Reset();brush.Reset();}
 }
 // Settings > Migration > Import from MyDockFinder.
 void ImportMyDockFinder(HWND h,bool replace){
@@ -1463,8 +1683,8 @@ LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l){
   if(selected==1){const auto [left,right]=CurrentContentEdges();const float by=y-BodyShift();const auto b=ApplicationsResetButton(right);
    if(x>=b.left&&x<b.right&&by>=b.top&&by<b.bottom){if(ApplicationsWindowResized()&&!DeleteFileW(ApplicationsWindowSizePath().c_str()))MessageBoxW(h,docky::ui::Text(L"Could not reset the Applications window size."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);InvalidateRect(h,nullptr,FALSE);return 0;}}
   if(selected==3||selected==1||selected==2||selected==10){const auto [left,right]=CurrentContentEdges();const float by=y-BodyShift();
-   for(int index:selected==10?std::vector<int>{9}:selected==2?std::vector<int>{8,kBottomOffsetSlider}:selected==3?(menuBarThemeGradient?std::vector<int>{0,6,7,3,4,5}:std::vector<int>{0,3,4,5}):std::vector<int>{1,2}){const auto track=SizeSliderTrack(index,left,right);const auto spec=SizeSpec(index);const float cx=track.left+(track.right-track.left)*(SizeValue(index)-spec.lo)/float(spec.hi-spec.lo);
-    if(x>=track.left-22&&x<=track.right+22&&by>=track.top-18&&by<=track.bottom+18){SetFocus(h);activeSizeSlider=index;if(index==0)menuKeyboardControl=0;else if(index<=2)appearanceKeyboard=index+2;else if(index==8||index==kBottomOffsetSlider)dockKeyboardRow=index==8?-2:-1;menuDragStart=SizeValue(index);menuSliderDragging=true;BeginSwitchPress(h,kSliderPress+index,true);menuSliderGrab=std::fabs(x-cx)<=20?x-cx:0;SetCapture(h);UpdateMenuSlider(h,x);InvalidateRect(h,nullptr,FALSE);return 0;}}}
+   for(int index:selected==10?std::vector<int>{9}:selected==2?std::vector<int>{8,kBottomOffsetSlider}:selected==3?(menuBarThemeGradient?std::vector<int>{0,6,7,3,4,5}:std::vector<int>{0,3,4,5}):std::vector<int>{kGlassTintSlider,1,2}){const auto track=SizeSliderTrack(index,left,right);const auto spec=SizeSpec(index);const float cx=track.left+(track.right-track.left)*(SizeValue(index)-spec.lo)/float(spec.hi-spec.lo);
+    if(x>=track.left-22&&x<=track.right+22&&by>=track.top-18&&by<=track.bottom+18){SetFocus(h);activeSizeSlider=index;if(index==0)menuKeyboardControl=0;else if(index==kGlassTintSlider)appearanceKeyboard=kGlassTintSlider;else if(index<=2)appearanceKeyboard=index+2;else if(index==8||index==kBottomOffsetSlider)dockKeyboardRow=index==8?-2:-1;menuDragStart=SizeValue(index);menuSliderDragging=true;BeginSwitchPress(h,kSliderPress+index,true);menuSliderGrab=std::fabs(x-cx)<=20?x-cx:0;SetCapture(h);UpdateMenuSlider(h,x);InvalidateRect(h,nullptr,FALSE);return 0;}}}
 
   const int sw=SettingsSwitchAt(h,x,y);if(sw>=0){SetFocus(h);if(sw==46)menuKeyboardControl=1;else if(sw==18)menuKeyboardControl=2;switchPressed=sw;switchDragging=false;switchDragStartX=x;switchDragStartPosition=SettingsSwitchValue(sw)?1.f:0.f;switchDragPosition=switchDragStartPosition;BeginSwitchPress(h,sw,true);SetCapture(h);InvalidateRect(h,nullptr,FALSE);return 0;}break;}
  case WM_CAPTURECHANGED:if(menuSliderDragging){menuSliderDragging=false;BeginSwitchPress(h,kSliderPress+activeSizeSlider,false);SizeValue(activeSizeSlider)=menuDragStart;PreviewMenuScale();InvalidateRect(h,nullptr,FALSE);}if(chromePressed>=0||switchPressed>=0){if(switchPressed>=0){if(switchDragging){auto& anim=switchMotion[switchPressed];const bool value=SettingsSwitchValue(switchPressed);anim.initialized=true;anim.on=value;anim.from=switchDragPosition;anim.to=value?1.f:0.f;anim.start=docky::vblank::AnimationMillis();}BeginSwitchPress(h,switchPressed,false);}chromePressed=-1;switchPressed=-1;switchDragging=false;InvalidateRect(h,nullptr,FALSE);}break;
@@ -1493,16 +1713,16 @@ LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l){
   if(visibleCategories.empty())return 0;
   if(w==VK_DOWN||w==VK_UP){MoveCategory(h,w==VK_DOWN?1:-1);return 0;}
   if((w==VK_SPACE||w==VK_RETURN)&&selected==5){if(liquid::settings::WriteBool(settingsPath,"controlCenter","mediaArtworkBackground",!mediaArtworkBackground)!=liquid::settings::SaveStatus::Saved)MessageBoxW(h,docky::ui::Text(L"Could not save settings. Your previous settings were preserved."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);Refresh();InvalidateRect(h,nullptr,FALSE);return 0;}
-  if(((selected==2&&dockKeyboardRow<0)||selected==10||(selected==3&&menuKeyboardControl==0)||(selected==1&&appearanceKeyboard>=3&&appearanceKeyboard<=4))&&(w==VK_LEFT||w==VK_RIGHT||w==VK_HOME||w==VK_END)){
-   activeSizeSlider=selected==2?(dockKeyboardRow==-2?8:kBottomOffsetSlider):selected==10?9:selected==3?0:appearanceKeyboard-2;const auto spec=SizeSpec(activeSizeSlider);auto& value=SizeValue(activeSizeSlider);value=w==VK_HOME?spec.lo:w==VK_END?spec.hi:std::clamp(value+(w==VK_LEFT?-1:1)*((GetKeyState(VK_SHIFT)&0x8000)?10:1),spec.lo,spec.hi);PreviewMenuScale();SaveMenuScale(h);return 0;}
+  if(((selected==2&&dockKeyboardRow<0)||selected==10||(selected==3&&menuKeyboardControl==0)||(selected==1&&((appearanceKeyboard>=3&&appearanceKeyboard<=4)||appearanceKeyboard==kGlassTintSlider)))&&(w==VK_LEFT||w==VK_RIGHT||w==VK_HOME||w==VK_END)){
+   activeSizeSlider=selected==2?(dockKeyboardRow==-2?8:kBottomOffsetSlider):selected==10?9:selected==3?0:appearanceKeyboard==kGlassTintSlider?kGlassTintSlider:appearanceKeyboard-2;const auto spec=SizeSpec(activeSizeSlider);auto& value=SizeValue(activeSizeSlider);value=w==VK_HOME?spec.lo:w==VK_END?spec.hi:std::clamp(value+(w==VK_LEFT?-1:1)*((GetKeyState(VK_SHIFT)&0x8000)?10:1)*(activeSizeSlider==kBottomOffsetSlider?10:1),spec.lo,spec.hi);PreviewMenuScale();SaveMenuScale(h);return 0;}
 
   if(w==VK_ESCAPE&&menuSliderDragging){menuSliderDragging=false;BeginSwitchPress(h,kSliderPress+activeSizeSlider,false);SizeValue(activeSizeSlider)=menuDragStart;PreviewMenuScale();ReleaseCapture();InvalidateRect(h,nullptr,FALSE);return 0;}
   if(w==VK_TAB&&selected==3){const bool back=(GetKeyState(VK_SHIFT)&0x8000)!=0;if((back&&menuKeyboardControl==0)||(!back&&menuKeyboardControl==2)){if(searchBox)FocusSearch();}else menuKeyboardControl+=back?-1:1;InvalidateRect(h,nullptr,FALSE);return 0;}
   if((w==VK_SPACE||w==VK_RETURN)&&selected==3&&menuKeyboardControl>0){const bool gradient=menuKeyboardControl==1;if(liquid::settings::WriteBool(settingsPath,gradient?"menuBar":"dock",gradient?"themeGradient":"gameCompatibility",gradient?!menuBarThemeGradient:!gameCompatibility)!=liquid::settings::SaveStatus::Saved)MessageBoxW(h,docky::ui::Text(L"Could not save settings. Your previous settings were preserved."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);Refresh();InvalidateRect(h,nullptr,FALSE);return 0;}
-  if(w==VK_TAB&&selected==1){const bool back=(GetKeyState(VK_SHIFT)&0x8000)!=0;if((back&&appearanceKeyboard==0)||(!back&&appearanceKeyboard==10)){if(searchBox)FocusSearch();}else appearanceKeyboard+=back?-1:1;InvalidateRect(h,nullptr,FALSE);return 0;}
+  if(w==VK_TAB&&selected==1){const bool back=(GetKeyState(VK_SHIFT)&0x8000)!=0;static const int order[]={0,1,2,kGlassTintSlider,3,4,5,6,7,8,9,10};int at=0;for(int i=0;i<12;++i)if(order[i]==appearanceKeyboard)at=i;if((back&&at==0)||(!back&&at==11)){if(searchBox)FocusSearch();}else appearanceKeyboard=order[at+(back?-1:1)];InvalidateRect(h,nullptr,FALSE);return 0;}
   if((w==VK_SPACE||w==VK_RETURN)&&selected==1&&appearanceKeyboard==10){ToggleLaunchpadOnly(h);return 0;}
-  if((w==VK_SPACE||w==VK_RETURN)&&selected==1&&appearanceKeyboard>=7){SetApplicationsOrder(h,appearanceKeyboard-7);return 0;}
-  if((w==VK_SPACE||w==VK_RETURN)&&selected==1&&appearanceKeyboard>=5){SetLanguage(h,appearanceKeyboard-5);return 0;}
+  if((w==VK_SPACE||w==VK_RETURN)&&selected==1&&appearanceKeyboard>=7&&appearanceKeyboard<=9){SetApplicationsOrder(h,appearanceKeyboard-7);return 0;}
+  if((w==VK_SPACE||w==VK_RETURN)&&selected==1&&appearanceKeyboard>=5&&appearanceKeyboard<=6){SetLanguage(h,appearanceKeyboard-5);return 0;}
   if((w==VK_SPACE||w==VK_RETURN)&&selected==1&&appearanceKeyboard<3){SetAppearance(h,appearanceKeyboard);return 0;}
   if(w==VK_TAB && selected==2){const bool backwards=(GetKeyState(VK_SHIFT)&0x8000)!=0;if((backwards&&dockKeyboardRow==-2)||(!backwards&&dockKeyboardRow==kGpuRow)){if(searchBox)FocusSearch();}else dockKeyboardRow+=backwards?-1:1;InvalidateRect(h,nullptr,FALSE);return 0;}
   if((w==VK_SPACE||w==VK_RETURN)&&selected==6){ActivateTaskbarControl(h,taskbarKeyboardControl);return 0;}
@@ -1596,6 +1816,7 @@ LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l){
      if(liquid::settings::WriteBool(settingsPath,"controlCenter",key,!oldValue)!=liquid::settings::SaveStatus::Saved)
       MessageBoxW(h,docky::ui::Text(L"Could not save settings. Your previous settings were preserved."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);
      Refresh();
+   }else if(pressed==kClassicLyricsSwitch){if(liquid::settings::WriteBool(settingsPath,"controlCenter","lyricsClassicBackground",!lyricsClassic)!=liquid::settings::SaveStatus::Saved)MessageBoxW(h,docky::ui::Text(L"Could not save settings. Your previous setting was preserved."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);Refresh();
    }else if(pressed==31||pressed==32||pressed==33||pressed==38){if(liquid::settings::WriteBool(settingsPath,"controlCenter",pressed==31?"wallpaperLyrics":pressed==32?"lyricsFullArtwork":pressed==33?"lyricsAutoReturn":"lyricsBeat",!(pressed==31?wallpaperLyrics:pressed==32?lyricsFullArtwork:pressed==33?lyricsAutoReturn:lyricsBeat))!=liquid::settings::SaveStatus::Saved)MessageBoxW(h,docky::ui::Text(L"Could not save settings. Your previous settings were preserved."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);Refresh();}
    else if(pressed==29){if(liquid::settings::WriteBool(settingsPath,"controlCenter","wallpaperAvoidBars",!wallpaperAvoidBars)!=liquid::settings::SaveStatus::Saved)MessageBoxW(h,docky::ui::Text(L"Could not save settings. Your previous settings were preserved."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);Refresh();}
    else if(pressed==28){if(liquid::settings::WriteBool(settingsPath,"controlCenter","musicWallpaper",!musicWallpaper)!=liquid::settings::SaveStatus::Saved)MessageBoxW(h,docky::ui::Text(L"Could not save settings. Your previous settings were preserved."),docky::ui::Text(L"DockOver Settings"),MB_OK|MB_ICONWARNING);Refresh();}
@@ -1629,7 +1850,9 @@ LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l){
   }
   if(y<60)return 0;
   y=liquid::settings::SettingsBodyY(y,contentScroll[selected].Position());
-  if(selected==1){if(y>=710&&y<822){for(int i=0;i<3;++i)if(Contains(ApplicationsSortOption(contentLeft,right,i),x,y)){appearanceKeyboard=7+i;SetApplicationsOrder(h,i);break;}return 0;}if(y>=558&&y<698){const float width=(right-contentLeft-44)*.5f;if(y>=604&&y<636){if(x>=contentLeft+16&&x<contentLeft+16+width){appearanceKeyboard=5;SetLanguage(h,0);}else if(x>=contentLeft+28+width&&x<right-16){appearanceKeyboard=6;SetLanguage(h,1);}}return 0;}for(int i=0;i<3;++i)if(Contains(AppearanceOption(contentLeft,right,i),x,y)){appearanceKeyboard=i;SetAppearance(h,i);break;}return 0;
+  if(selected==1&&[&]{const auto g=GlassLayout(contentLeft,right);return x>=g.preview.left&&x<g.preview.right&&y>=g.preview.top&&y<g.preview.bottom;}()){
+   glassPicture=(glassPicture+1)%kGlassPictureCount;InvalidateRect(h,nullptr,FALSE);return 0;}
+  if(selected==1){if(y>=710+kAppearanceShift&&y<822+kAppearanceShift){for(int i=0;i<3;++i)if(Contains(ApplicationsSortOption(contentLeft,right,i),x,y)){appearanceKeyboard=7+i;SetApplicationsOrder(h,i);break;}return 0;}if(y>=558+kAppearanceShift&&y<698+kAppearanceShift){const float width=(right-contentLeft-44)*.5f;if(y>=604+kAppearanceShift&&y<636+kAppearanceShift){if(x>=contentLeft+16&&x<contentLeft+16+width){appearanceKeyboard=5;SetLanguage(h,0);}else if(x>=contentLeft+28+width&&x<right-16){appearanceKeyboard=6;SetLanguage(h,1);}}return 0;}for(int i=0;i<3;++i)if(Contains(AppearanceOption(contentLeft,right,i),x,y)){appearanceKeyboard=i;SetAppearance(h,i);break;}return 0;
   }
   else if(selected==3&&Contains(GamesListButton(contentLeft,right),x,y)){OpenGamesList(h);return 0;}
   else if(selected==10&&Contains(LyricsFolderButton(contentLeft,right),x,y)){OpenLyricsFolder(h);return 0;}

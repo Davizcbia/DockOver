@@ -20,6 +20,7 @@
 #include "../theme_state.h"
 #include "../menu_surface.h"
 #include "../glass_params.h"
+#include "../glass_clarity.h"
 #include "../lab_slider.h"
 #include "../log.h"
 #include "../vblank.h"
@@ -2261,6 +2262,7 @@ void ThemeChanged() {
 
 UINT taskbarCreated = 0, hostStarted = 0;
 LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == dock::glassclarity::Message() && m != 0) { RepaintAll(); return 0; }  // Settings is dragging the Liquid Glass slider
     if (m == docky::vblank::kMsgVBlank) {  // widget glides, one step per display frame
         glideTicker.Ack();
         std::vector<HWND> moving; for (const auto& g : glides) moving.push_back(g.h);
@@ -2371,7 +2373,7 @@ LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SampleSystem();
             if (Wallpaper::Get().Stale()) { Wallpaper::Get().Invalidate(); RepaintAll(); GetStacks().Relayout(); }  // new wallpaper, no broadcast
             const auto rev = liquid::settings::ReadRevision(liquid::settings::DefaultPath());
-            if (rev != themeRevision) { themeRevision = rev; ThemeChanged(); const auto pf = liquid::settings::Load(liquid::settings::DefaultPath()).value; docky::ui::SetLanguage(pf.appearance.language); gameCompatDesktop = pf.dock.gameCompatibility; docky::vblank::SetCaps(pf.performance.animationFps, pf.performance.captureFps); }
+            if (rev != themeRevision) { themeRevision = rev; const auto pf = liquid::settings::Load(liquid::settings::DefaultPath()).value; dock::glassclarity::Seed(pf.appearance.glassTint); ThemeChanged(); docky::ui::SetLanguage(pf.appearance.language); gameCompatDesktop = pf.dock.gameCompatibility; docky::vblank::SetCaps(pf.performance.animationFps, pf.performance.captureFps); }
             static int ticks = 0;
             if (++ticks % 5 == 0) {
                 ReloadManifests();
@@ -2510,7 +2512,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     liquid::popup::SetRenderDevice(SharedUiDevice());  // menus, panels and halos share one device (see SharedUiDevice)
     { wchar_t local[MAX_PATH]{}; if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) dock::GlassSettingsStore::Get().LoadReadOnly(std::wstring(local) + L"\\LiquidDock\\glass.json"); }
     themeRevision = liquid::settings::ReadRevision(liquid::settings::DefaultPath());
-    { const auto pf = liquid::settings::Load(liquid::settings::DefaultPath()).value; docky::ui::SetLanguage(pf.appearance.language); gameCompatDesktop = pf.dock.gameCompatibility; docky::vblank::SetCaps(pf.performance.animationFps, pf.performance.captureFps); }
+    { const auto pf = liquid::settings::Load(liquid::settings::DefaultPath()).value; dock::glassclarity::Seed(pf.appearance.glassTint); docky::ui::SetLanguage(pf.appearance.language); gameCompatDesktop = pf.dock.gameCompatibility; docky::vblank::SetCaps(pf.performance.animationFps, pf.performance.captureFps); }
     theme = CurrentTheme();
     { const auto p = liquid::theme::Palette(theme.dark ? 2 : 1, theme.dark, theme.contrast); liquid::popup::SetTheme(theme.contrast || !theme.dark, liquid::theme::ColorRef(p.surface), liquid::theme::ColorRef(p.primary)); }
     SampleSystem();

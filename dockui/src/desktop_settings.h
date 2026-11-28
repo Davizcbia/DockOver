@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <string>
 #include <vector>
 namespace liquid::settings {
@@ -11,7 +12,7 @@ namespace liquid::settings {
 struct Dock { bool diagnostics = false; bool useMacIconMask = true; bool autoHide = false; bool hideSnapLayouts = false; bool genieMinimize = false; bool stagePerspective = true; bool gameCompatibility = false;
     bool lowLatencyGlass = false;
     int iconSize = 46;               // Dock icon size in DIP (screen width limits the live size)
-    int bottomOffsetPercent = 0;  // percent of the Dock monitor height, 0..25
+    float bottomOffsetPercent = 0;  // percent of the Dock monitor height, 0..25, stepless (fractions are kept)
     int magnification = 126;         // hover magnification in percent added to the icon (0 = none, 150 = 2.5x); default 2.26x
     int downloadsCount = 6;          // files the Downloads fan shows (3..10)
     bool downloadsVertical = false;  // the fan rises straight up instead of curving
@@ -44,7 +45,23 @@ bool ValidStatusCell(const std::wstring& id);
 struct MenuBar { int scalePercent=100; bool enabled=true; bool themeGradient=true; int gradientOpacity=90, gradientLength=100; /* % of the bar height, 40..300 (above 100 the fade continues below the bar) */ bool showNetSpeed=false, showTemperature=false; /* status sensors, opt-in (system_sensors.h) */ bool captureNotifications=false; bool hideSystemNotifications=true; int notificationBlur=20, notificationBlurFade=100, notificationShade=30; /* defaults: the user's tuning, 2026-11-19 */ }; struct Launchpad { int densityPreset=0, iconSize=96, gapX=80, gapY=48; bool hideLabels=false;
  bool showWindows=false; /* false (macOS): only the live wallpaper behind Launchpad; true: the live screen with its windows */ };
 struct AudioOutputPreference { std::wstring id, name; std::string icon; bool hidden=false; };
-struct ControlCenter { std::vector<AudioOutputPreference> audioOutputs; bool mediaArtworkBackground=false; bool musicWallpaper=false; /* desktop background shows the playing music's artwork (docky-now-playing --wallpaper) */ bool wallpaperAvoidBars=true; /* that artwork is fitted between the menu bar and the Dock */ bool wallpaperLyrics=true; /* lyrics on that desktop artwork */ bool lyricsFullArtwork=true; /* lyrics keep the borderless artwork (else: artwork card) */ bool animatedArtwork=true; bool lyricsDoubleClickSeek=true; bool keepArtworkWhenPaused=false; /* paused music keeps the artwork and lyrics on screen (else they fade out after 2.5 s) */ bool localMusicTags=true; /* a track named like a file (song.mp3) is looked up on this PC: its tags, cover and .lrc */ bool hideDesktopIconsWithWidgets=true; /* the hide-DockOver-Desktop shortcut also hides Windows desktop icons */ bool lyricsAutoReturn=true; /* scrolled lyrics return to the sung line */ int musicSensitivity=50; int musicResponse=1; /* 0 Instant, 1 Balanced, 2 Smooth */ int musicFps=60; /* frame rate cap of the music views' animation: 30/60/120/240, 0 = unlimited */ bool lyricsBeat=true; /* lyrics pulse with the music (WASAPI loopback) */ int lyricsOffsetMs=300; /* lyrics shown this much earlier (-3000..3000) */ int shortcutLyrics=0x34C, shortcutArtwork=0x34D, shortcutDesktop=0x344, shortcutNowPlaying=0x34E; /* global shortcuts, (MOD_* << 8) | virtual key, 0 = none; defaults Ctrl+Alt+L / M / D / N: desktop lyrics, music wallpaper, hide DockOver Desktop, full-screen Now Playing */ int backdropBlur=60; /* 0..100 %: strength of the blur behind the whole Control Center */ }; struct Appearance { int mode=0, settingsScalePercent=90, applicationsScalePercent=80, applicationsSort=0; bool applicationsLaunchpadOnly=true; std::string language="en"; }; // 0 system, 1 light, 2 dark
+enum class ControlId { Wifi, Media, Bluetooth, Airplane, Focus, Battery, Stage, Display, Sound, Count };
+inline constexpr std::array kControlKeys{"wifi", "media", "bluetooth", "airplane", "focus", "battery", "stage", "display", "sound"};
+static_assert(kControlKeys.size() == static_cast<size_t>(ControlId::Count));
+constexpr bool IsRoundControl(ControlId id) {
+    return id == ControlId::Airplane || id == ControlId::Focus || id == ControlId::Stage;
+}
+struct ControlPlacement {
+    ControlId id;
+    int diameter = 54;  // Round controls only, in DIP.
+    bool operator==(const ControlPlacement&) const = default;
+};
+inline std::vector<ControlPlacement> DefaultControls() {
+    std::vector<ControlPlacement> controls;
+    for (size_t i = 0; i < kControlKeys.size(); ++i) controls.push_back({static_cast<ControlId>(i)});
+    return controls;
+}
+struct ControlCenter { std::vector<AudioOutputPreference> audioOutputs; std::vector<ControlPlacement> controls = DefaultControls(); bool mediaArtworkBackground=false; bool musicWallpaper=false; /* desktop background shows the playing music's artwork (docky-now-playing --wallpaper) */ bool wallpaperAvoidBars=true; /* that artwork is fitted between the menu bar and the Dock */ bool wallpaperLyrics=true; /* lyrics on that desktop artwork */ bool lyricsFullArtwork=true; /* lyrics keep the borderless artwork (else: artwork card) */ bool animatedArtwork=true; bool lyricsDoubleClickSeek=true; bool keepArtworkWhenPaused=false; /* paused music keeps the artwork and lyrics on screen (else they fade out after 2.5 s) */ bool localMusicTags=true; /* a track named like a file (song.mp3) is looked up on this PC: its tags, cover and .lrc */ bool hideDesktopIconsWithWidgets=true; /* the hide-DockOver-Desktop shortcut also hides Windows desktop icons */ bool lyricsAutoReturn=true; /* scrolled lyrics return to the sung line */ int musicSensitivity=50; int musicResponse=1; /* 0 Instant, 1 Balanced, 2 Smooth */ int musicFps=60; /* frame rate cap of the music views' animation: 30/60/120/240, 0 = unlimited */ bool lyricsBeat=true; bool lyricsClassicBackground=false; /* lyrics background: false = the cover field, true = the original drifting cover with silk */ /* lyrics pulse with the music (WASAPI loopback) */ int lyricsOffsetMs=300; /* lyrics shown this much earlier (-3000..3000) */ int shortcutLyrics=0x34C, shortcutArtwork=0x34D, shortcutDesktop=0x344, shortcutNowPlaying=0x34E; /* global shortcuts, (MOD_* << 8) | virtual key, 0 = none; defaults Ctrl+Alt+L / M / D / N: desktop lyrics, music wallpaper, hide DockOver Desktop, full-screen Now Playing */ int backdropBlur=60; /* 0..100 %: strength of the blur behind the whole Control Center */ }; struct Appearance { int mode=0, settingsScalePercent=90, applicationsScalePercent=80, applicationsSort=0; int glassTint=0; /* 0..100: Liquid Glass from clear (0, the tuned glass) to tinted (100, macOS 27 "most opaque"); glass_clarity.h */ bool applicationsLaunchpadOnly=true; std::string language="en"; }; // 0 system, 1 light, 2 dark
 // Windows taskbar integration. hideOnStartup is a preference only; the current visibility is runtime state
 // owned by the Desktop Manager. hotkeyModifiers uses MOD_* bits (MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4);
 // hotkeyKey 0 means "no shortcut". Default suggestion: Ctrl + Alt + T.
@@ -88,14 +105,21 @@ SaveStatus WriteMenuBarInt(const std::wstring& path, const std::string& key, int
 SaveStatus WriteApplicationsSort(const std::wstring& path, int order);
 SaveStatus WriteLanguage(const std::wstring& path, const std::string& language);
 SaveStatus WriteUiScale(const std::wstring& path, const std::string& key, int percent);
+SaveStatus WriteGlassTint(const std::wstring& path, int percent);  // appearance.glassTint, 0..100
 // Taskbar shortcut integers: hotkeyModifiers 0..7 (Alt/Ctrl/Shift; Win is never stored), hotkeyKey 0..254.
 SaveStatus WriteTaskbarInt(const std::wstring& path, const std::string& key, int value);
 SaveStatus WriteAppearanceMode(const std::wstring& path, int mode);
 // Control Center integers: backdropBlur 0..100.
 SaveStatus WriteAudioOutputs(const std::wstring& path, const std::vector<AudioOutputPreference>& outputs);
+SaveStatus WriteControlLayout(const std::wstring& path, const std::vector<ControlPlacement>& controls);
 SaveStatus WriteControlCenterInt(const std::wstring& path, const std::string& key, int value);
 // Dock integers: downloadsCount 3..10, iconSizeV2 1..65535.
 SaveStatus WriteDockInt(const std::wstring& path, const std::string& key, int value);
+// dock.bottomOffsetPercent with two decimals (0..25).
+SaveStatus WriteDockOffset(const std::wstring& path, float percent);
+// Settings > Dock > Dock bottom offset while the slider is dragged: posted to the Dock window (class LiquidDockV01),
+// wParam = hundredths of a percent; the Dock moves at once, the setting is saved on release. (WM_APP + 240)
+inline constexpr unsigned kDockOffsetPreviewMsg = 0x8000 + 240;
 // The status group's cells (validated: known ids only, no duplicates, at most 16).
 SaveStatus WriteStatusCells(const std::wstring& path, const std::vector<std::wstring>& cells);
 // The order of the Dock's right-hand items (validated: ValidTailKey, no duplicates, at most 8).

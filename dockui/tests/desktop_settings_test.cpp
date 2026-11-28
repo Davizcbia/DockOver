@@ -28,6 +28,7 @@ int wmain(int argc, wchar_t** argv) {
        SearchCategories(L"windows taskbar")!=std::vector<int>{6} ||
        SearchCategories(L"density")!=std::vector<int>{4} ||
        SearchCategories(L"menu bar size")!=std::vector<int>{3} ||
+       SearchCategories(L"liquid glass")!=std::vector<int>{1} || SearchCategories(L"\u6DB2\u6001\u73BB\u7483")!=std::vector<int>{1} ||
        SearchCategories(L"network speed")!=std::vector<int>{3} || SearchCategories(L"temperature")!=std::vector<int>{3} ||
        SearchCategories(L"温度")!=std::vector<int>{3} || SearchCategories(L"gradient length")!=std::vector<int>{3} ||
        SearchCategories(L"lock dragging")!=std::vector<int>{2} ||
@@ -95,6 +96,11 @@ int wmain(int argc, wchar_t** argv) {
     ok=ok&&WriteBool(file,"appearance","applicationsLaunchpadOnly",false)==SaveStatus::Saved && !Load(file).value.appearance.applicationsLaunchpadOnly;
     ok=ok&&WriteStatusCells(file,{L"combo",L"control",L"clock",L"tray"})==SaveStatus::Saved&&Load(file).value.dock.statusCells.size()==4;
     ok=ok&&!Load(file).value.dock.statusBatteryPercent&&WriteBool(file,"dock","statusBatteryPercent",true)==SaveStatus::Saved&&Load(file).value.dock.statusBatteryPercent;
+    // Appearance > Liquid Glass: 0 (clear) by default, 0..100 saved, out-of-range writes refused and the value kept.
+    ok=ok&&Load(file).value.appearance.glassTint==0&&WriteGlassTint(file,40)==SaveStatus::Saved&&Load(file).value.appearance.glassTint==40&&
+       WriteGlassTint(file,101)==SaveStatus::Invalid&&WriteGlassTint(file,-1)==SaveStatus::Invalid&&Load(file).value.appearance.glassTint==40&&
+       WriteGlassTint(file,0)==SaveStatus::Saved&&Load(file).value.appearance.glassTint==0;
+    if(!ok){std::puts("FAIL glass tint");return 1;}
     if(!ok){std::puts("FAIL menu bar enabled / status cells");return 1;}
     ok = ok && Load(file).value.controlCenter.animatedArtwork && Load(file).value.controlCenter.lyricsDoubleClickSeek;
     ok = ok && WriteBool(file, "controlCenter", "animatedArtwork", false) == SaveStatus::Saved &&
@@ -135,6 +141,15 @@ int wmain(int argc, wchar_t** argv) {
             outputs[1].icon == "airpods-pro-2-usbc" && !outputs[1].hidden;
     }
     if (!ok) { std::puts("FAIL audio output preferences"); return 1; }
+    const std::vector<ControlPlacement> custom{{ControlId::Focus, 64}, {ControlId::Sound}, {ControlId::Stage, 44}};
+    ok = Load(file).value.controlCenter.controls == DefaultControls() &&
+        WriteControlLayout(file, custom) == SaveStatus::Saved &&
+        WriteControlLayout(file, {{ControlId::Stage, 55}}) == SaveStatus::Invalid &&
+        WriteControlLayout(file, {{ControlId::Stage}, {ControlId::Stage}}) == SaveStatus::Invalid &&
+        Load(file).value.controlCenter.controls == custom &&
+        Load(file).value.controlCenter.audioOutputs.size() == 2 &&
+        WriteControlLayout(file, {}) == SaveStatus::Saved && Load(file).value.controlCenter.controls.empty();
+    if (!ok) { std::puts("FAIL Control Center layout preferences"); return 1; }
     // Removable Dock items and the right-hand order.
     {const auto d=Load(file).value.dock;ok=ok&&d.showDownloads&&d.showTrash&&d.showDivider&&d.tailOrder.empty();}
     ok=ok&&WriteBool(file,"dock","showTrash",false)==SaveStatus::Saved&&!Load(file).value.dock.showTrash&&Load(file).value.dock.showDownloads;

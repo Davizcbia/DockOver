@@ -2,8 +2,8 @@
 // GPU Genie for minimize_dock (measured 2026-11-11 on Windows 11 26200):
 //  * once a window is minimized, PrintWindow is black and a Windows.Graphics.Capture item for the window yields no
 //    frames, but a DWM thumbnail of it still shows the last content;
-//  * so the window is captured by placing its DWM thumbnail in an off-screen host window (no redirection bitmap, so
-//    the rounded corners stay transparent) and capturing that host once with Windows.Graphics.Capture (15-30 ms);
+//  * an off-screen DWM thumbnail host lets Windows.Graphics.Capture snapshot the still-visible window even
+//    when direct borderless capture is unavailable. Late captures are checked for blank frames;
 //  * the Genie is then one continuous mesh of that texture (with mips), drawn on a render thread into a
 //    composition swap chain paced by its frame-latency waitable object, so it runs at the display's rate.
 // MyDockFinder's Dock_64.exe uses the same building blocks (Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -38,9 +38,12 @@ inline RECT FitTile(const RECT& tile, SIZE source) {
 }
 
 // Starts the render thread. When an animation ends (or could not start) it posts `message` to `notify` with
-// wParam = MAKEWPARAM(direction + 1, ok ? 1 : 0) and lParam = the window.
+// wParam = MAKEWPARAM(direction + 1, Result) and lParam = the window.
+enum class Result : WORD { Unavailable, Complete, NoFrame };
 bool Start(HWND notify, UINT message);
 void Stop();
+// The Dock has shown its tile, or Windows has restored the source window.
+void AcknowledgeHandoff(HWND window, int direction);
 // Queues a Genie (+1 minimize, -1 restore). The window must already be minimized. `normal` is its restored rectangle.
 void Animate(HWND window, const RECT& normal, int direction, double seconds);
 // The tile's icon rectangle in screen pixels (updated every Dock frame; the tile moves while the Dock makes room).
@@ -51,5 +54,7 @@ void Forget(HWND window);
 // as soon as they are minimized, so the DWM thumbnail taken after minimize starts is blank (white) for them; the next
 // minimize Genie of this window uses this picture instead when it is at most a few seconds old.
 void Snapshot(HWND window);
+// Stage a cached frame directly behind the visible window while the caption button is held.
+void PrepareMinimize(HWND window, const RECT& visible);
 
 }  // namespace dock::minimize::gpu

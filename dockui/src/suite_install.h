@@ -43,9 +43,14 @@ inline std::wstring ProcessImage(DWORD pid) {
     return good ? std::wstring(image, length) : std::wstring{};
 }
 
+// The standalone Music Player's folder: DockOverMusic.exe beside the program, and no DockOver Manager. A build
+// directory has both (every target is built there); it is DockOver's own folder, so its Now Playing, wallpaper and
+// Settings must not step aside for the installed suite (they exited at once when the suite was registered, 2026-11-28).
 inline bool StandaloneMusicRuntime(const std::wstring& image) {
     const auto slash = image.find_last_of(L"\\/");
-    return slash != std::wstring::npos && FileExists(image.substr(0, slash + 1) + L"DockOverMusic.exe");
+    if (slash == std::wstring::npos) return false;
+    const auto folder = image.substr(0, slash + 1);
+    return FileExists(folder + L"DockOverMusic.exe") && !FileExists(folder + L"LiquidDesktopManager.exe");
 }
 
 inline bool Active() {

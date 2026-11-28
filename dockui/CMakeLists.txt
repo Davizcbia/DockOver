@@ -5,7 +5,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 string(RANDOM LENGTH 32 ALPHABET 0123456789abcdef LIQUID_BUILD_ID)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/liquid_build_id.h" "#pragma once\n#define LIQUID_BUILD_MARKER \"LiquidDesktopBuild:${LIQUID_BUILD_ID}\"\n")
 # Software update (Settings > About): the version is the GitHub release tag; see package_docky.ps1.
-set(DOCKY_VERSION "1.4.1")  # the GitHub release tag of this version; raise it for every release
+set(DOCKY_VERSION "1.4.2")  # the GitHub release tag of this version; raise it for every release
 set(DOCKDROP_VERSION "0.4.1")
 set(DOCKOVER_MUSIC_VERSION "0.3.0")
 set(DOCKY_UPDATE_REPO "Davizcbia/DockOver")  # GitHub repository whose releases carry updates (public)
@@ -343,7 +343,7 @@ target_include_directories(LiquidDesktopSettingsApp PRIVATE "${CMAKE_CURRENT_BIN
 target_link_libraries(LiquidDesktopSettingsApp PRIVATE LiquidDesktopSettings d2d1 dwrite dwmapi shell32 advapi32)
 
 # Settings reuses the same GPU material, renderer, shader bytecode and WGC source as menus.
-set(SETTINGS_GLASS_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/../experiments/liquid-glass-27/glass27.hlsl")
+set(SETTINGS_GLASS_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/settings_glass.hlsl")
 add_custom_command(OUTPUT "${SHADER_OUT}/settings_glass_ps.h"
     COMMAND ${FXC_EXECUTABLE} /nologo /O3 /WX /T ps_5_0 /E PSSettings /I "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
             /Vn g_GlassPS /Fh "${SHADER_OUT}/settings_glass_ps.h" "${SETTINGS_GLASS_SHADER}"
@@ -374,6 +374,13 @@ add_executable(LiquidDockVisualModelTest tests/dock_model_visual_test.cpp src/do
 target_compile_features(LiquidDockVisualModelTest PRIVATE cxx_std_20)
 target_include_directories(LiquidDockVisualModelTest PRIVATE src)
 
+add_executable(DockyGlassClarityTest tests/glass_clarity_test.cpp src/glass_params.cpp src/json_lite.cpp)
+target_compile_features(DockyGlassClarityTest PRIVATE cxx_std_20)
+target_compile_definitions(DockyGlassClarityTest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(DockyGlassClarityTest PRIVATE src)
+if(MSVC)
+ target_compile_options(DockyGlassClarityTest PRIVATE /utf-8)
+endif()
 add_executable(DockySettingsGlassTest tests/settings_glass_test.cpp src/glass_params.cpp src/json_lite.cpp)
 target_compile_features(DockySettingsGlassTest PRIVATE cxx_std_20)
 target_compile_definitions(DockySettingsGlassTest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

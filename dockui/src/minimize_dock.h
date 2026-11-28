@@ -5,8 +5,8 @@
 // window still shows its last content, and a thumbnail can show just a band of its source (rcSource). MyDockFinder
 // imports the DWM thumbnail APIs and offers "DWMThumbnail" as its capture method. So:
 //  * a click-through, colour-keyed topmost overlay hosts DWM thumbnails (DWM composes them; no pixels are copied);
-//  * Genie = one continuous GPU mesh of the captured window (genie_gpu.h, display-paced on its own thread); when that
-//    capture is unavailable, ~96 horizontal bands of the window, each a thumbnail placed along the funnel;
+//  * Genie = one continuous GPU mesh of the captured window (genie_gpu.h, display-paced on its own thread). An
+//    unusable source uses the app icon. Unsupported GPU rendering can fall back to DWM thumbnail bands;
 //  * the Dock tile itself is a live thumbnail of the minimized window, fitted into the tile;
 //  * clicking the tile plays the Genie in reverse and restores the window.
 // Windows' own minimize animation would run at the same time, so Genie plays only while it is off (Settings > Dock >
@@ -24,6 +24,8 @@ void Shutdown();
 void StagePark(HWND window);
 void StageRestore(HWND window);
 bool StageOwnsMinimize(HWND window);
+// Hold the source image while the Dock lays out the new tile.
+void StartPendingGenie(HWND window);
 // Each Dock frame: the tile's icon rectangle in screen pixels (empty rect = not visible).
 void SetTileRect(HWND window, const RECT& screen);
 bool SuppressFallbackTile(HWND window);
